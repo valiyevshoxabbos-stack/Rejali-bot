@@ -1,12 +1,13 @@
 """
-AltronBek 4.0.1: Telegram Profil (Userbot) — Test: Faqat Qabul Qilish va O'rganish (Strict Read/Learn-Only).
+AltronBek 4.0.1: Telegram Profil (Userbot) — Shaxsiy Akkauntga Kirish,
+Kontaktlar/Chatlar Ro'yxati (chat_id bilan) va Qat'iy Faqat O'rganish (learn_only) Moduli.
 
 Qat'iy xavfsizlik va izolyatsiya qoidalari:
-- Ushbu test bosqichida profil orqali boshqa chatlarga xabar yuborish, forward qilish,
-  reaksiya bosish yoki avto-javob berish MUTLAQO YO'Q (`mode = 'learn_only'`).
-- Faqat `profile_watched_chats` jadvalida `is_enabled = 1` bo'lgan chatlardan keluvchi xabarlar
-  qabul qilinib, `profile_learned_messages` jadvaliga saqlanadi va mavzu/xulosa ajratiladi.
-- Agar Telethon kutubxonasi o'rnatilmagan yoki sessiya sozlanmagan bo'lsa,
+- Akkaunt ulangach, boshqa chatlarga xabar yuborish, forward qilish, reaksiya bosish
+  yoki avto-javob berish MUTLAQO YO'Q (`mode = 'learn_only'`).
+- Faqat `profile_watched_chats` jadvalida `is_enabled = 1` bo'lgan `chat_id` lardan keluvchi
+  xabarlar qabul qilinib, `profile_learned_messages` jadvaliga saqlanadi va o'rganiladi.
+- Agar Telethon kutubxonasi o'rnatilmagan yoki sessiya/API ma'lumotlari sozlanmagan bo'lsa,
   botning qolgan barcha bo'limlari 100% xatosiz ishlashda davom etadi (Full Isolation).
 """
 
@@ -41,6 +42,12 @@ CHAT_TYPE_LABELS = {
     "group": "👥 Guruh (group)",
     "supergroup": "🏢 Superguruh (supergroup)",
     "channel": "📢 Kanal (channel)",
+}
+CHAT_TYPE_SHORT = {
+    "private": "shaxsiy",
+    "group": "guruh",
+    "supergroup": "superguruh",
+    "channel": "kanal",
 }
 
 TOPIC_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -87,7 +94,7 @@ class ProfileLibraryMissingError(ProfileError):
 
 
 class ProfileNotConfiguredError(ProfileError):
-    """TG_API_ID / TG_API_HASH / TG_USERBOT_SESSION sozlanmagan."""
+    """TELEGRAM_API_ID / TELEGRAM_API_HASH / sessiya sozlanmagan."""
 
 
 class ProfileNotAuthorizedError(ProfileError):
@@ -97,6 +104,14 @@ class ProfileNotAuthorizedError(ProfileError):
 class ProfileAddState(StatesGroup):
     waiting_chat = State()
     waiting_type = State()
+
+
+class ProfileLoginState(StatesGroup):
+    waiting_api_id = State()
+    waiting_api_hash = State()
+    waiting_phone = State()
+    waiting_code = State()
+    waiting_password = State()
 
 
 def btn(text: str, data: str) -> InlineKeyboardButton:
@@ -192,8 +207,28 @@ def toggle_watched_chat(row_id: int) -> dict | None:
     if not row:
         return None
     new_val = 0 if int(row["is_enabled"]) else 1
-    db.ex("UPDATE profile_watched_chats SET is_enabled = ? WHERE id = ?", (new_val, int(row_id)))
+    db.ex("UPDATE profile_watched_chats SET is_enabled = ?, mode = 'learn_only' WHERE id = ?", (new_val, int(row_id)))
     return get_watched_chat_by_id(row_id)
+
+
+def toggle_or_add_watched_chat(
+    chat_id: int | str,
+    title: str = "",
+    chat_type: str | None = None,
+) -> dict:
+    """Kontaktlar/chatlar ro'yxatidan chatni bir bosishda yoqadi/o'chiradi yoki qo'shadi."""
+    cid = parse_chat_id(chat_id)
+    existing = get_watched_chat(cid)
+    if existing is None:
+        return add_watched_chat(cid, title=title, chat_type=chat_type, is_enabled=True)
+    new_val = 0 if int(existing["is_enabled"]) else 1
+    new_title = (title or "").strip()[:120] or existing["title"]
+    new_type = infer_chat_type(cid, chat_type or existing.get("chat_type"))
+    db.ex(
+        "UPDATE profile_watched_chats SET is_enabled = ?, title = ?, chat_type = ?, mode = 'learn_only' WHERE id = ?",
+        (new_val, new_title, new_type, existing["id"]),
+    )
+    return get_watched_chat_by_id(existing["id"])  # type: ignore[return-value]
 
 
 def delete_watched_chat(row_id: int) -> bool:
@@ -402,7 +437,170 @@ def get_learned_counts_by_chat() -> dict[int, int]:
     return {int(r["chat_id"]): int(r["c"]) for r in rows}
 
 
-# ------------------------------------------------------------------ 3. Pluggable Read-Only Session / Listener
+# ------------------------------------------------------------------ 3. Pluggable Login & Read-Only Session / Listener
+
+def _merge_contacts_and_dialogs(dialogs: list[dict], contacts: list[dict]) -> list[dict]:
+    merged: dict[int, dict] = {}
+    for item in dialogs:
+        cid = int(item["chat_id"])
+        merged[cid] = {
+            "chat_id": cid,
+            "title": (item.get("title") or f"Chat {cid}").strip()[:120],
+            "chat_type": infer_chat_type(cid, item.get("chat_type")),
+            "source": item.get("source") or "dialog",
+            "username": item.get("username"),
+            "phone": item.get("phone"),
+        }
+    for item in contacts:
+        cid = int(item["chat_id"])
+        if cid in merged:
+            if not merged[cid].get("phone") and item.get("phone"):
+                merged[cid]["phone"] = item["phone"]
+            if not merged[cid].get("username") and item.get("username"):
+                merged[cid]["username"] = item["username"]
+            continue
+        merged[cid] = {
+            "chat_id": cid,
+            "title": (item.get("title") or f"Kontakt {cid}").strip()[:120],
+            "chat_type": infer_chat_type(cid, item.get("chat_type") or "private"),
+            "source": "contact",
+            "username": item.get("username"),
+            "phone": item.get("phone"),
+        }
+    return list(merged.values())
+
+
+class MockLoginClient:
+    """
+    Testlar uchun Telegram login (send_code -> code -> optional 2FA password -> StringSession) mock klienti.
+    Tarmoq va sleep ishlatmaydi.
+    """
+
+    def __init__(
+        self,
+        api_id: int,
+        api_hash: str,
+        *,
+        valid_code: str = "12345",
+        requires_password: bool = False,
+        valid_password: str = "secret2fa",
+        session_str: str = "MOCK-STRING-SESSION-v1",
+        account_label: str = "Umarkhan (@umarkhan)",
+    ):
+        self.api_id = api_id
+        self.api_hash = api_hash
+        self.valid_code = valid_code
+        self.requires_password = requires_password
+        self.valid_password = valid_password
+        self.session_str = session_str
+        self.account_label = account_label
+        self.phone: str | None = None
+        self.phone_code_hash = "mock_hash_001"
+        self.closed = False
+        self.outbound_calls: list[dict] = []
+
+    async def send_code(self, phone: str) -> dict:
+        self.phone = phone
+        return {"ok": True, "phone_code_hash": self.phone_code_hash}
+
+    async def sign_in(self, phone: str, code: str, phone_code_hash: str | None = None) -> dict:
+        if code != self.valid_code:
+            raise ProfileError("Tasdiqlash kodi noto'g'ri.")
+        if self.requires_password:
+            return {"ok": False, "needs_password": True}
+        return {
+            "ok": True,
+            "needs_password": False,
+            "session_str": self.session_str,
+            "account_label": self.account_label,
+        }
+
+    async def sign_in_password(self, password: str) -> dict:
+        if password != self.valid_password:
+            raise ProfileError("2FA parol noto'g'ri.")
+        return {
+            "ok": True,
+            "session_str": self.session_str,
+            "account_label": self.account_label,
+        }
+
+    async def close(self):
+        self.closed = True
+
+
+class TelethonLoginClient:
+    """
+    Haqiqiy Telethon orqali Telegram shaxsiy akkauntga kirish klienti.
+    Faqat kirish va StringSession olish uchun ishlatiladi; hech qanday xabar yubormaydi.
+    """
+
+    def __init__(self, api_id: int, api_hash: str):
+        self.api_id = int(api_id)
+        self.api_hash = api_hash
+        self._client = None
+
+    async def _ensure_client(self):
+        if self._client is not None:
+            return self._client
+        try:
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
+        except ImportError as exc:
+            raise ProfileLibraryMissingError("Telethon kutubxonasi o'rnatilmagan") from exc
+
+        client = TelegramClient(StringSession(), self.api_id, self.api_hash)
+        await client.connect()
+        self._client = client
+        return client
+
+    async def send_code(self, phone: str) -> dict:
+        client = await self._ensure_client()
+        sent = await client.send_code_request(phone)
+        return {"ok": True, "phone_code_hash": sent.phone_code_hash}
+
+    @staticmethod
+    async def _export_result(client) -> dict:
+        me = await client.get_me()
+        fname = getattr(me, "first_name", "") or ""
+        lname = getattr(me, "last_name", "") or ""
+        uname = getattr(me, "username", "") or ""
+        phone = getattr(me, "phone", "") or ""
+        full_name = f"{fname} {lname}".strip()
+        if uname:
+            label = f"{full_name} (@{uname})".strip()
+        elif full_name:
+            label = full_name
+        else:
+            label = phone or str(getattr(me, "id", "Profil"))
+        return {
+            "ok": True,
+            "needs_password": False,
+            "session_str": client.session.save(),
+            "account_label": label[:120],
+        }
+
+    async def sign_in(self, phone: str, code: str, phone_code_hash: str | None = None) -> dict:
+        client = await self._ensure_client()
+        from telethon.errors import SessionPasswordNeededError
+        try:
+            await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+        except SessionPasswordNeededError:
+            return {"ok": False, "needs_password": True}
+        return await self._export_result(client)
+
+    async def sign_in_password(self, password: str) -> dict:
+        client = await self._ensure_client()
+        await client.sign_in(password=password)
+        return await self._export_result(client)
+
+    async def close(self):
+        if self._client is not None:
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+            self._client = None
+
 
 class MockUserbotSession:
     """
@@ -410,11 +608,20 @@ class MockUserbotSession:
     Strict learn-only: tashqi yuborish metodlari chaqirilmasligi kafolatlanadi.
     """
 
-    def __init__(self, ai_hook: Callable[..., Any] | None = None):
+    def __init__(
+        self,
+        ai_hook: Callable[..., Any] | None = None,
+        dialogs: list[dict] | None = None,
+        contacts: list[dict] | None = None,
+        account_label: str = "Umarkhan (@umarkhan)",
+    ):
         self.connected = False
         self.started = False
         self.mode = MODE_LEARN_ONLY
         self.ai_hook = ai_hook
+        self.dialogs: list[dict] = list(dialogs or [])
+        self.contacts: list[dict] = list(contacts or [])
+        self.account_label = account_label
         self._on_message: Callable[..., Any] | None = None
         self.outbound_calls: list[dict] = []
 
@@ -427,6 +634,9 @@ class MockUserbotSession:
         self.connected = False
         self.started = False
         self._on_message = None
+
+    async def fetch_contacts_and_dialogs(self, limit: int = 100) -> list[dict]:
+        return _merge_contacts_and_dialogs(self.dialogs, self.contacts)[:limit]
 
     async def emit_incoming(
         self,
@@ -457,8 +667,9 @@ class MockUserbotSession:
 
 class TelethonReadOnlySession:
     """
-    Haqiqiy Telethon sessiyasi (faqat telethon o'rnatilgan va env sozlanganda ishlaydi).
-    Qat'iy faqat o'qish: faqat incoming NewMessage tinglanadi, hech qanday javob/yozish API'si chaqirilmaydi.
+    Haqiqiy Telethon sessiyasi (faqat telethon o'rnatilgan va sessiya sozlanganda ishlaydi).
+    Qat'iy faqat o'qish: faqat incoming NewMessage, dialoglar va kontaktlarni o'qiydi;
+    hech qanday javob/yozish API'si chaqirilmaydi.
     """
 
     def __init__(self, api_id: int, api_hash: str, session_str: str):
@@ -467,6 +678,7 @@ class TelethonReadOnlySession:
         self.session_str = session_str
         self.connected = False
         self.mode = MODE_LEARN_ONLY
+        self.account_label: str | None = None
         self._client = None
         self._task: asyncio.Task | None = None
 
@@ -482,6 +694,15 @@ class TelethonReadOnlySession:
         if not await client.is_user_authorized():
             await client.disconnect()
             raise ProfileNotAuthorizedError("Userbot sessiyasi avtorizatsiyadan o'tmagan")
+
+        try:
+            me = await client.get_me()
+            if me is not None:
+                fname = getattr(me, "first_name", "") or ""
+                uname = getattr(me, "username", "") or ""
+                self.account_label = f"{fname} (@{uname})".strip() if uname else (fname or str(getattr(me, "id", "")))
+        except Exception:
+            pass
 
         @client.on(events.NewMessage(incoming=True))
         async def _on_new_message(event):
@@ -518,6 +739,59 @@ class TelethonReadOnlySession:
         self.connected = True
         self._task = asyncio.create_task(self._run_loop())
 
+    async def fetch_contacts_and_dialogs(self, limit: int = 100) -> list[dict]:
+        if self._client is None or not self.connected:
+            return []
+        dialogs_out: list[dict] = []
+        contacts_out: list[dict] = []
+
+        try:
+            dialogs = await self._client.get_dialogs(limit=limit)
+            for d in dialogs:
+                cid = getattr(d, "id", None)
+                if cid is None:
+                    continue
+                if getattr(d, "is_channel", False) and not getattr(d, "is_group", False):
+                    ctype = "channel"
+                elif getattr(d, "is_group", False):
+                    ctype = "supergroup" if str(cid).startswith("-100") else "group"
+                else:
+                    ctype = "private"
+                ent = getattr(d, "entity", None)
+                dialogs_out.append({
+                    "chat_id": int(cid),
+                    "title": getattr(d, "name", None) or getattr(d, "title", None) or f"Chat {cid}",
+                    "chat_type": ctype,
+                    "source": "dialog",
+                    "username": getattr(ent, "username", None),
+                    "phone": getattr(ent, "phone", None),
+                })
+        except Exception as exc:
+            app.log.warning(f"Dialoglarni olishda xatolik: {exc}")
+
+        try:
+            from telethon.tl.functions.contacts import GetContactsRequest
+            res = await self._client(GetContactsRequest(hash=0))
+            for u in getattr(res, "users", []) or []:
+                uid = getattr(u, "id", None)
+                if uid is None:
+                    continue
+                fname = getattr(u, "first_name", "") or ""
+                lname = getattr(u, "last_name", "") or ""
+                full_name = f"{fname} {lname}".strip() or getattr(u, "username", None) or f"Kontakt {uid}"
+                contacts_out.append({
+                    "chat_id": int(uid),
+                    "title": full_name,
+                    "chat_type": "private",
+                    "source": "contact",
+                    "username": getattr(u, "username", None),
+                    "phone": getattr(u, "phone", None),
+                })
+        except Exception as exc:
+            app.log.warning(f"Kontaktlarni olishda xatolik: {exc}")
+
+        return _merge_contacts_and_dialogs(dialogs_out, contacts_out)[:limit]
+
     async def _run_loop(self):
         if self._client is None:
             return
@@ -548,8 +822,11 @@ class TelethonReadOnlySession:
 
 
 _custom_session_factory: Callable[[], Any] | None = None
+_custom_login_factory: Callable[[int, str], Any] | None = None
 _active_session: Any = None
 _last_status_reason: str | None = None
+_PENDING_LOGINS: dict[int, dict[str, Any]] = {}
+_CACHED_ACCOUNT_CHATS: list[dict] = []
 
 
 def set_session_factory(factory: Callable[[], Any] | None):
@@ -558,11 +835,20 @@ def set_session_factory(factory: Callable[[], Any] | None):
     _custom_session_factory = factory
 
 
+def set_login_factory(factory: Callable[[int, str], Any] | None):
+    """Testlarda mock Telegram login klientini ulash uchun."""
+    global _custom_login_factory
+    _custom_login_factory = factory
+
+
 def reset_session_factory():
-    global _custom_session_factory, _active_session, _last_status_reason
+    global _custom_session_factory, _custom_login_factory, _active_session, _last_status_reason
     _custom_session_factory = None
+    _custom_login_factory = None
     _active_session = None
     _last_status_reason = None
+    _PENDING_LOGINS.clear()
+    _CACHED_ACCOUNT_CHATS.clear()
 
 
 def _is_telethon_available() -> bool:
@@ -573,15 +859,75 @@ def _is_telethon_available() -> bool:
         return False
 
 
+def _read_api_pair() -> tuple[int, str, str] | None:
+    """
+    TELEGRAM_API_ID / TELEGRAM_API_HASH (yoki TG_API_ID / TG_API_HASH) ni
+    avval env'dan, bo'lmasa DB `settings` dan o'qiydi.
+    Returns: (api_id, api_hash, source: 'env' | 'db')
+    """
+    env_id = (os.getenv("TELEGRAM_API_ID") or os.getenv("TG_API_ID") or "").strip()
+    env_hash = (os.getenv("TELEGRAM_API_HASH") or os.getenv("TG_API_HASH") or "").strip()
+    if env_id.isdigit() and env_hash:
+        return int(env_id), env_hash, "env"
+
+    db_id = (db.get_setting("profile_api_id") or "").strip()
+    db_hash = (db.get_setting("profile_api_hash") or "").strip()
+    if db_id.isdigit() and db_hash:
+        return int(db_id), db_hash, "db"
+    return None
+
+
 def _read_userbot_credentials() -> tuple[int, str, str] | None:
-    raw_id = (os.getenv("TG_API_ID") or os.getenv("TELEGRAM_API_ID") or "").strip()
-    api_hash = (os.getenv("TG_API_HASH") or os.getenv("TELEGRAM_API_HASH") or "").strip()
-    sess = (os.getenv("TG_USERBOT_SESSION") or os.getenv("USERBOT_SESSION") or "").strip()
-    if not (raw_id and api_hash and sess):
+    pair = _read_api_pair()
+    if pair is None:
         return None
-    if not raw_id.isdigit():
+    api_id, api_hash, _ = pair
+    sess = (
+        os.getenv("TG_USERBOT_SESSION")
+        or os.getenv("USERBOT_SESSION")
+        or db.get_setting("profile_session_str")
+        or ""
+    ).strip()
+    if not sess:
         return None
-    return int(raw_id), api_hash, sess
+    return api_id, api_hash, sess
+
+
+def save_userbot_credentials(
+    api_id: int | None = None,
+    api_hash: str | None = None,
+    session_str: str | None = None,
+    account_label: str | None = None,
+):
+    if api_id is not None:
+        db.set_setting("profile_api_id", str(int(api_id)))
+    if api_hash is not None:
+        db.set_setting("profile_api_hash", str(api_hash).strip())
+    if session_str is not None:
+        db.set_setting("profile_session_str", str(session_str).strip())
+    if account_label is not None:
+        db.set_setting("profile_account_label", str(account_label).strip()[:120])
+
+
+def clear_saved_session():
+    for k in ("profile_session_str", "profile_account_label"):
+        db.del_setting(k)
+    _CACHED_ACCOUNT_CHATS.clear()
+
+
+def _create_login_client(api_id: int, api_hash: str):
+    if _custom_login_factory is not None:
+        return _custom_login_factory(api_id, api_hash)
+    return TelethonLoginClient(api_id, api_hash)
+
+
+async def _cleanup_pending_login(uid: int):
+    entry = _PENDING_LOGINS.pop(uid, None)
+    if entry and entry.get("client") is not None:
+        try:
+            await entry["client"].close()
+        except Exception:
+            pass
 
 
 def get_connection_status() -> dict:
@@ -589,6 +935,10 @@ def get_connection_status() -> dict:
     creds = _read_userbot_credentials()
     has_factory = _custom_session_factory is not None
     connected = bool(_active_session is not None and getattr(_active_session, "connected", False))
+    acc_label = (
+        getattr(_active_session, "account_label", None)
+        or db.get_setting("profile_account_label")
+    )
 
     if connected:
         adapter = "mock" if isinstance(_active_session, MockUserbotSession) else "telethon"
@@ -598,7 +948,7 @@ def get_connection_status() -> dict:
         reason = _last_status_reason or "Mock sessiya tayyor (ulanish kutilmoqda)"
     elif not creds:
         adapter = "none"
-        reason = _last_status_reason or "Sessiya sozlanmagan (TG_API_ID / TG_API_HASH / TG_USERBOT_SESSION yo'q)"
+        reason = _last_status_reason or "Akkauntga kirilmagan («🔐 Akkauntga kirish» orqali ulang)"
     elif not lib_ok:
         adapter = "none"
         reason = _last_status_reason or "Telethon kutubxonasi o'rnatilmagan (izolyatsiya rejimi)"
@@ -612,6 +962,7 @@ def get_connection_status() -> dict:
         "library_available": lib_ok or has_factory,
         "mode": MODE_LEARN_ONLY,
         "adapter": adapter,
+        "account_label": acc_label,
         "reason": reason,
     }
 
@@ -650,6 +1001,8 @@ async def start_listener() -> dict:
         sess = TelethonReadOnlySession(api_id, api_hash, sess_str)
         await sess.start(process_incoming_message)
         _active_session = sess
+        if getattr(sess, "account_label", None):
+            db.set_setting("profile_account_label", sess.account_label)
         _last_status_reason = "Telethon sessiyasi ulandi (learn_only)"
         return {"ok": True, **get_connection_status()}
     except Exception as exc:
@@ -665,12 +1018,39 @@ async def start_listener() -> dict:
 
 async def stop_listener():
     global _active_session
+    _CACHED_ACCOUNT_CHATS.clear()
     if _active_session is not None:
         try:
             await _active_session.stop()
         except Exception as exc:
             app.log.warning(f"Profil listener to'xtatishda xatolik: {exc}")
         _active_session = None
+
+
+async def get_account_chats_and_contacts(force_refresh: bool = False, limit: int = 100) -> dict:
+    """
+    Ulangan userbot akkauntidan kontaktlar va chatlar (dialoglar) ro'yxatini oladi.
+    Ulanmagan bo'lsa ham xato chiqarmasdan `ok=False` qaytaradi.
+    """
+    global _CACHED_ACCOUNT_CHATS
+    if _active_session is None or not getattr(_active_session, "connected", False):
+        return {
+            "ok": False,
+            "items": [],
+            "reason": "Akkaunt ulanmagan. Avval «🔐 Akkauntga kirish» orqali ulaning.",
+        }
+    if _CACHED_ACCOUNT_CHATS and not force_refresh:
+        return {"ok": True, "items": list(_CACHED_ACCOUNT_CHATS)}
+    try:
+        fetcher = getattr(_active_session, "fetch_contacts_and_dialogs", None)
+        if fetcher is None:
+            return {"ok": False, "items": [], "reason": "Joriy sessiya kontakt/chat ro'yxatini qo'llab-quvvatlamaydi."}
+        items = await fetcher(limit=limit)
+        _CACHED_ACCOUNT_CHATS = list(items)
+        return {"ok": True, "items": list(_CACHED_ACCOUNT_CHATS)}
+    except Exception as exc:
+        app.log.warning(f"Kontaktlar va chatlarni olishda xatolik: {exc}")
+        return {"ok": False, "items": [], "reason": f"Ro'yxatni olib bo'lmadi: {exc}"}
 
 
 # ------------------------------------------------------------------ 4. Bot UI ("👤 Profil (Test: O'rganish)")
@@ -682,10 +1062,11 @@ def render_profile_home() -> tuple[str, InlineKeyboardMarkup]:
     _, total_learned = list_learned_messages(limit=1, offset=0)
     ai_on = db.get_setting("profile_ai_learn", "1") == "1"
 
+    acc_info = f" — <b>{app.esc(st['account_label'])}</b>" if st.get("account_label") else ""
     conn_line = (
-        f"🟢 <b>Ulangan</b> ({app.esc(st['adapter'])})"
+        f"🟢 <b>Ulangan</b> ({app.esc(st['adapter'])}{acc_info})"
         if st["connected"]
-        else f"⏸ <b>Kutilmoqda / Izolyatsiya</b> — {app.esc(st['reason'])}"
+        else f"⏸ <b>Ulanmagan / Izolyatsiya</b> — {app.esc(st['reason'])}"
     )
 
     lines = [
@@ -708,13 +1089,69 @@ def render_profile_home() -> tuple[str, InlineKeyboardMarkup]:
                 f"(<code>{c['chat_id']}</code>, {app.esc(c['chat_type'])}) — {cnt} ta yozuv"
             )
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [btn("➕ Chat qo'shish", "pf:add"), btn(f"📋 Tanlangan chatlar ({len(chats)})", "pf:chats")],
-        [btn(f"🧠 O'rganilgan ma'lumotlar ({total_learned})", "pf:learned:0")],
-        [btn(f"🤖 AI tahlil: {'✅ Yoqilgan' if ai_on else '⏸ O‘chirilgan'}", "pf:aitoggle")],
-        [btn("⬅️ Sozlamalar", "se:home")],
-    ])
-    return "\n".join(lines), kb
+    rows: list[list[InlineKeyboardButton]] = []
+    if st["connected"]:
+        rows.append([btn("📇 Kontaktlar va chatlar", "pf:browse:0"), btn("🔌 Chiqish", "pf:logout")])
+    else:
+        rows.append([btn("🔐 Akkauntga kirish", "pf:login")])
+    rows.append([btn("➕ Qo'lda chat qo'shish", "pf:add"), btn(f"📋 Tanlangan chatlar ({len(chats)})", "pf:chats")])
+    rows.append([btn(f"🧠 O'rganilgan ma'lumotlar ({total_learned})", "pf:learned:0")])
+    rows.append([btn(f"🤖 AI tahlil: {'✅ Yoqilgan' if ai_on else '⏸ O‘chirilgan'}", "pf:aitoggle")])
+    rows.append([btn("⬅️ Sozlamalar", "se:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_account_chats_browser(items: list[dict], page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    per_page = 6
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    cur_page = min(max(0, page), total_pages - 1)
+    start = cur_page * per_page
+    chunk = items[start : start + per_page]
+
+    watched_map = {int(c["chat_id"]): c for c in list_watched_chats()}
+    lines = [
+        f"📇 <b>Akkauntdagi kontaktlar va chatlar</b> (sahifa {cur_page + 1}/{total_pages}, jami {total} ta)\n"
+        "<i>Kuzatish uchun kerakli chat tugmasini bosing (faqat <code>learn_only</code>):</i>\n"
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if not chunk:
+        lines.append("<i>Kontaktlar yoki chatlar topilmadi.</i>")
+    else:
+        for it in chunk:
+            cid = int(it["chat_id"])
+            w = watched_map.get(cid)
+            if w and int(w["is_enabled"]):
+                icon = "✅"
+                state_lbl = "kuzatilmoqda"
+            elif w:
+                icon = "⏸"
+                state_lbl = "o'chirilgan"
+            else:
+                icon = "➕"
+                state_lbl = "tanlanmagan"
+
+            t_short = CHAT_TYPE_SHORT.get(it["chat_type"], it["chat_type"])
+            src_lbl = "kontakt" if it.get("source") == "contact" else "chat"
+            uname = f" @{app.esc(it['username'])}" if it.get("username") else ""
+            lines.append(
+                f"{icon} <b>{app.esc(it['title'])}</b>{uname}\n"
+                f"   <code>{cid}</code> · {t_short} ({src_lbl}) · {state_lbl}"
+            )
+            btn_title = it["title"][:22]
+            rows.append([btn(f"{icon} {btn_title} | {cid}", f"pf:pick:{cid}:{cur_page}")])
+
+    nav: list[InlineKeyboardButton] = []
+    if cur_page > 0:
+        nav.append(btn("⬅️ Oldingi", f"pf:browse:{cur_page - 1}"))
+    if (cur_page + 1) * per_page < total:
+        nav.append(btn("Keyingi ➡️", f"pf:browse:{cur_page + 1}"))
+    if nav:
+        rows.append(nav)
+
+    rows.append([btn("🔄 Yangilash", "pf:browse_refresh"), btn("⬅️ Profil", "pf:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def render_watched_chats() -> tuple[str, InlineKeyboardMarkup]:
@@ -725,7 +1162,7 @@ def render_watched_chats() -> tuple[str, InlineKeyboardMarkup]:
         text = (
             "📋 <b>Tanlangan chatlar</b>\n\n"
             "Hali birorta ham chat qo'shilmagan.\n"
-            "«➕ Chat qo'shish» tugmasi orqali <code>chat_id</code> kiriting."
+            "Akkaunt chatlaridan tanlang yoki «➕ Qo'lda chat qo'shish» orqali <code>chat_id</code> kiriting."
         )
     else:
         lines = ["📋 <b>Tanlangan chatlar</b>\n<i>Faqat 🟢 yoqilgan chatlardan xabarlar o'rganiladi.</i>\n"]
@@ -739,7 +1176,7 @@ def render_watched_chats() -> tuple[str, InlineKeyboardMarkup]:
             rows.append([btn(f"{icon} {c['title'][:26]} ({cnt})", f"pf:chat:{c['id']}")])
         text = "\n".join(lines)
 
-    rows.append([btn("➕ Chat qo'shish", "pf:add"), btn("⬅️ Profil", "pf:home")])
+    rows.append([btn("➕ Qo'lda chat qo'shish", "pf:add"), btn("⬅️ Profil", "pf:home")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -814,8 +1251,11 @@ def render_learned_view(page: int = 0, chat_row_id: int | None = None) -> tuple[
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
+# ------------------------------------------------------------------ 5. Handlers: Home, Login Flow, Browse & CRUD
+
 @router.message(Command("profil"))
 async def cmd_profile(message: Message, state: FSMContext):
+    await _cleanup_pending_login(message.from_user.id)
     await state.clear()
     txt, kb = render_profile_home()
     await messenger.send(txt, "info", kb)
@@ -823,6 +1263,7 @@ async def cmd_profile(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "pf:home")
 async def cb_profile_home(cb: CallbackQuery, state: FSMContext):
+    await _cleanup_pending_login(cb.from_user.id)
     await state.clear()
     await cb.answer()
     txt, kb = render_profile_home()
@@ -837,6 +1278,299 @@ async def cb_profile_ai_toggle(cb: CallbackQuery):
     txt, kb = render_profile_home()
     await _safe_edit(cb.message, txt, kb)
 
+
+# ---- Login FSM: API ID/Hash (env yoki qo'lda) -> Telefon -> Kod -> 2FA Parol -> Sessiya
+
+@router.callback_query(F.data == "pf:login")
+async def cb_profile_login_start(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    uid = cb.from_user.id
+    await _cleanup_pending_login(uid)
+    await state.clear()
+
+    if not _is_telethon_available() and _custom_login_factory is None:
+        await messenger.send(
+            "⚠️ <b>Telethon kutubxonasi o'rnatilmagan.</b>\n"
+            "Real Telegram profilga ulanish uchun <code>telethon</code> paketi kerak.\n"
+            "<i>Botning qolgan barcha funksiyalari odatdagidek ishlashda davom etadi.</i>",
+            "info",
+            bind_trigger=False,
+        )
+        return
+
+    pair = _read_api_pair()
+    if pair is not None:
+        api_id, api_hash, src = pair
+        await state.update_data(login_api_id=api_id, login_api_hash=api_hash)
+        await state.set_state(ProfileLoginState.waiting_phone)
+        await common.ask(
+            state,
+            f"🔐 <b>Telegram akkauntga kirish</b> (rejim: <code>learn_only</code>)\n\n"
+            f"• API ID (<code>{src}</code>): <code>{api_id}</code>\n\n"
+            "Telefon raqamingizni xalqaro formatda kiriting (masalan: <code>+998901234567</code>):",
+            [[("✏️ Boshqa API ID/Hash kiritish", "pf:login:new_api")]],
+        )
+        return
+
+    await state.set_state(ProfileLoginState.waiting_api_id)
+    await common.ask(
+        state,
+        "🔐 <b>Telegram akkauntga kirish (1/4)</b>\n\n"
+        "<code>TELEGRAM_API_ID</code> (my.telegram.org dan olinadigan raqamli ID) ni kiriting:",
+    )
+
+
+@router.callback_query(F.data == "pf:login:new_api")
+async def cb_profile_login_new_api(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(ProfileLoginState.waiting_api_id)
+    await common.ask(
+        state,
+        "🔐 <b>Yangi API ma'lumotlari (1/4)</b>\n\n"
+        "<code>TELEGRAM_API_ID</code> (raqam) ni kiriting:",
+    )
+
+
+@router.message(ProfileLoginState.waiting_api_id)
+async def process_login_api_id(message: Message, state: FSMContext):
+    await common.track_user(state, message)
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await messenger.send("⚠️ API ID musbat butun son bo'lishi kerak.", "confirm", bind_trigger=False)
+        return
+    await state.update_data(login_api_id=int(raw))
+    await state.set_state(ProfileLoginState.waiting_api_hash)
+    await common.ask(
+        state,
+        "🔐 <b>Telegram akkauntga kirish (2/4)</b>\n\n"
+        "<code>TELEGRAM_API_HASH</code> ni kiriting:",
+    )
+
+
+@router.message(ProfileLoginState.waiting_api_hash)
+async def process_login_api_hash(message: Message, state: FSMContext):
+    await common.track_user(state, message)
+    raw = (message.text or "").strip()
+    if len(raw) < 10:
+        await messenger.send("⚠️ API Hash noto'g'ri ko'rinadi (kamida 10 ta belgi).", "confirm", bind_trigger=False)
+        return
+    await state.update_data(login_api_hash=raw)
+    await state.set_state(ProfileLoginState.waiting_phone)
+    await common.ask(
+        state,
+        "📱 <b>Telegram akkauntga kirish (3/4)</b>\n\n"
+        "Telefon raqamingizni xalqaro formatda kiriting (masalan: <code>+998901234567</code>):",
+    )
+
+
+@router.message(ProfileLoginState.waiting_phone)
+async def process_login_phone(message: Message, state: FSMContext):
+    await common.track_user(state, message)
+    raw_phone = re.sub(r"[\s\-()]+", "", (message.text or "").strip())
+    if not re.fullmatch(r"\+?\d{7,16}", raw_phone):
+        await messenger.send("⚠️ Telefon raqam noto'g'ri. Masalan: <code>+998901234567</code>", "confirm", bind_trigger=False)
+        return
+    phone = raw_phone if raw_phone.startswith("+") else f"+{raw_phone}"
+
+    data = await state.get_data()
+    api_id = data.get("login_api_id")
+    api_hash = data.get("login_api_hash")
+    if not api_id or not api_hash:
+        await messenger.send("⚠️ API ID/Hash topilmadi. Jarayonni qaytadan boshlang.", "confirm", bind_trigger=False)
+        await common.clear_prompts(state)
+        await state.clear()
+        return
+
+    uid = message.from_user.id
+    await _cleanup_pending_login(uid)
+    client = _create_login_client(int(api_id), str(api_hash))
+    try:
+        res = await client.send_code(phone)
+    except Exception as exc:
+        await client.close()
+        app.log.warning(f"Telegram kod yuborishda xatolik: {exc}")
+        await messenger.send(f"⚠️ Kod yuborib bo'lmadi: <code>{app.esc(exc)}</code>", "confirm", bind_trigger=False)
+        return
+
+    _PENDING_LOGINS[uid] = {
+        "client": client,
+        "api_id": int(api_id),
+        "api_hash": str(api_hash),
+        "phone": phone,
+        "phone_code_hash": res.get("phone_code_hash"),
+    }
+    await state.set_state(ProfileLoginState.waiting_code)
+    await common.ask(
+        state,
+        "📩 <b>Tasdiqlash kodi yuborildi!</b>\n\n"
+        "Telegramdan kelgan kodni kiriting.\n"
+        "<i>Maslahat: Telegram kodni yashirib qo'ymasligi uchun oraliq bilan yozishingiz mumkin (masalan: <code>12 345</code>).</i>",
+    )
+
+
+async def _finalize_login(uid: int, state: FSMContext, api_id: int, api_hash: str, session_str: str, account_label: str):
+    save_userbot_credentials(
+        api_id=api_id,
+        api_hash=api_hash,
+        session_str=session_str,
+        account_label=account_label,
+    )
+    await _cleanup_pending_login(uid)
+    await common.clear_prompts(state)
+    await state.clear()
+
+    listener_res = await start_listener()
+    chats_res = await get_account_chats_and_contacts(force_refresh=True)
+
+    status_txt = (
+        f"✅ <b>Telegram akkaunt ulandi!</b>\n"
+        f"• 👤 <b>Profil:</b> {app.esc(account_label)}\n"
+        f"• 🛡 <b>Rejim:</b> <code>learn_only</code> (faqat qabul qilish va o'rganish)\n"
+        f"• 🔌 <b>Tinglovchi:</b> {'🟢 Faol' if listener_res.get('connected') else '⚠️ Kutish holatida'}\n"
+    )
+
+    if chats_res["ok"] and chats_res["items"]:
+        browser_txt, browser_kb = render_account_chats_browser(chats_res["items"], page=0)
+        await messenger.send(status_txt + "\n" + browser_txt, "info", browser_kb, bind_trigger=False)
+    else:
+        txt, kb = render_profile_home()
+        await messenger.send(status_txt + "\n" + txt, "info", kb, bind_trigger=False)
+
+
+@router.message(ProfileLoginState.waiting_code)
+async def process_login_code(message: Message, state: FSMContext):
+    await common.track_user(state, message)
+    code = re.sub(r"[\s.\-]+", "", (message.text or "").strip())
+    if not code or not code.isdigit():
+        await messenger.send("⚠️ Kod faqat raqamlardan iborat bo'lishi kerak (masalan: <code>12345</code> yoki <code>12 345</code>).", "confirm", bind_trigger=False)
+        return
+
+    uid = message.from_user.id
+    pending = _PENDING_LOGINS.get(uid)
+    if not pending:
+        await messenger.send("⚠️ Kirish sessiyasi topilmadi. Qaytadan boshlang.", "confirm", bind_trigger=False)
+        await common.clear_prompts(state)
+        await state.clear()
+        return
+
+    client = pending["client"]
+    try:
+        res = await client.sign_in(
+            phone=pending["phone"],
+            code=code,
+            phone_code_hash=pending.get("phone_code_hash"),
+        )
+    except Exception as exc:
+        app.log.warning(f"Telegram kod tekshirishda xatolik: {exc}")
+        await messenger.send(f"⚠️ Kod tasdiqlanmadi: <code>{app.esc(exc)}</code>", "confirm", bind_trigger=False)
+        return
+
+    if res.get("needs_password"):
+        await state.set_state(ProfileLoginState.waiting_password)
+        await common.ask(
+            state,
+            "🔒 <b>Ikki bosqichli tekshiruv (2FA) yoqilgan</b>\n\n"
+            "Telegram bulutli parolingizni kiriting (xabar tekshiruvdan so'ng o'chiriladi):",
+        )
+        return
+
+    await _finalize_login(
+        uid=uid,
+        state=state,
+        api_id=pending["api_id"],
+        api_hash=pending["api_hash"],
+        session_str=res["session_str"],
+        account_label=res.get("account_label") or pending["phone"],
+    )
+
+
+@router.message(ProfileLoginState.waiting_password)
+async def process_login_password(message: Message, state: FSMContext):
+    await common.track_user(state, message)
+    pwd = (message.text or "").strip()
+    if not pwd:
+        await messenger.send("⚠️ 2FA parol bo'sh bo'lmasligi kerak.", "confirm", bind_trigger=False)
+        return
+
+    uid = message.from_user.id
+    pending = _PENDING_LOGINS.get(uid)
+    if not pending:
+        await messenger.send("⚠️ Kirish sessiyasi topilmadi. Qaytadan boshlang.", "confirm", bind_trigger=False)
+        await common.clear_prompts(state)
+        await state.clear()
+        return
+
+    client = pending["client"]
+    try:
+        res = await client.sign_in_password(pwd)
+    except Exception as exc:
+        app.log.warning(f"Telegram 2FA tekshirishda xatolik: {exc}")
+        await messenger.send(f"⚠️ 2FA parol tasdiqlanmadi: <code>{app.esc(exc)}</code>", "confirm", bind_trigger=False)
+        return
+
+    await _finalize_login(
+        uid=uid,
+        state=state,
+        api_id=pending["api_id"],
+        api_hash=pending["api_hash"],
+        session_str=res["session_str"],
+        account_label=res.get("account_label") or pending["phone"],
+    )
+
+
+@router.callback_query(F.data == "pf:logout")
+async def cb_profile_logout(cb: CallbackQuery):
+    await stop_listener()
+    clear_saved_session()
+    await cb.answer("Sessiya uzildi")
+    txt, kb = render_profile_home()
+    await _safe_edit(cb.message, txt, kb)
+
+
+# ---- Contacts & Chats Browser + Selection
+
+@router.callback_query(F.data.regexp(r"^pf:browse:\d+$"))
+async def cb_profile_browse(cb: CallbackQuery):
+    page = int(cb.data.split(":")[2])
+    res = await get_account_chats_and_contacts(force_refresh=False)
+    if not res["ok"]:
+        await cb.answer(res.get("reason", "Ulanmagan"), show_alert=True)
+        return
+    await cb.answer()
+    txt, kb = render_account_chats_browser(res["items"], page=page)
+    await _safe_edit(cb.message, txt, kb)
+
+
+@router.callback_query(F.data == "pf:browse_refresh")
+async def cb_profile_browse_refresh(cb: CallbackQuery):
+    res = await get_account_chats_and_contacts(force_refresh=True)
+    if not res["ok"]:
+        await cb.answer(res.get("reason", "Yangilab bo'lmadi"), show_alert=True)
+        return
+    await cb.answer("Ro'yxat yangilandi")
+    txt, kb = render_account_chats_browser(res["items"], page=0)
+    await _safe_edit(cb.message, txt, kb)
+
+
+@router.callback_query(F.data.regexp(r"^pf:pick:-?\d+:\d+$"))
+async def cb_profile_pick_from_browser(cb: CallbackQuery):
+    parts = cb.data.split(":")
+    cid = int(parts[2])
+    page = int(parts[3])
+
+    res = await get_account_chats_and_contacts(force_refresh=False)
+    items = res.get("items") or []
+    match = next((it for it in items if int(it["chat_id"]) == cid), None)
+    title = match["title"] if match else f"Chat {cid}"
+    ctype = match["chat_type"] if match else None
+
+    saved = toggle_or_add_watched_chat(cid, title=title, chat_type=ctype)
+    await cb.answer("Kuzatish yoqildi" if int(saved["is_enabled"]) else "Kuzatish o'chirildi")
+    txt, kb = render_account_chats_browser(items, page=page)
+    await _safe_edit(cb.message, txt, kb)
+
+
+# ---- Watched Chats List, Manual Add, Detail, Toggle, Delete, Learned View
 
 @router.callback_query(F.data == "pf:chats")
 async def cb_profile_chats(cb: CallbackQuery):

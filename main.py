@@ -24,7 +24,7 @@ CORE = [
     "menu", "schedules", "reminders", "qazo", "sleep", "birthdays", "weight",
     "stats", "settings", "cleanup", "summary", "status", "restore",
 ]
-OPTIONAL = ["weather", "calculator", "challenges", "finance", "market", "health", "education", "uni", "ai"]
+OPTIONAL = ["weather", "calculator", "challenges", "finance", "market", "health", "education", "uni", "ai", "profile"]
 
 CHANGELOGS: dict[str, str] = {
     "3.6": (
@@ -176,13 +176,19 @@ def load_features() -> list:
             if name == "ai":
                 app.AI_LOAD_ERROR = None
         except ModuleNotFoundError as e:
-            if e.name != mod_name and name != "ai":
+            if e.name != mod_name and name not in ("ai", "profile"):
                 raise
             if name == "ai":
                 app.AI_LOAD_ERROR = f"ModuleNotFoundError: {e}"
                 app.log.error(f"AI moduli yuklanmadi (izolyatsiya rejimi): {e}")
                 try:
                     db.log_error("AILoadError", str(e), traceback.format_exc(), "main.load_features")
+                except Exception:
+                    pass
+            elif name == "profile":
+                app.log.warning(f"Profil moduli yuklanmadi (izolyatsiya rejimi): {e}")
+                try:
+                    db.log_error("ProfileLoadError", str(e), traceback.format_exc(), "main.load_features")
                 except Exception:
                     pass
             continue
@@ -192,6 +198,13 @@ def load_features() -> list:
                 app.log.error(f"AI modulini yuklashda xatolik (bot ishlashda davom etadi): {e}")
                 try:
                     db.log_error("AILoadError", str(e), traceback.format_exc(), "main.load_features")
+                except Exception:
+                    pass
+                continue
+            if name == "profile":
+                app.log.warning(f"Profil modulini yuklashda xatolik (bot ishlashda davom etadi): {e}")
+                try:
+                    db.log_error("ProfileLoadError", str(e), traceback.format_exc(), "main.load_features")
                 except Exception:
                     pass
                 continue
@@ -334,7 +347,20 @@ async def amain():
         app.log.warning(f"Migratsiya oynasini yuborishda xatolik: {e}")
     if "finance" in app.OPTIONAL:
         await app.OPTIONAL["finance"].startup_sync()
-    await app.dp.start_polling(app.bot)
+    if "profile" in app.OPTIONAL and hasattr(app.OPTIONAL["profile"], "start_listener"):
+        try:
+            await app.OPTIONAL["profile"].start_listener()
+        except Exception as e:
+            app.log.warning(f"Profil tinglovchisi ishga tushmadi (izolyatsiya): {e}")
+            db.log_error("ProfileStartupError", str(e), traceback.format_exc(), "main.amain")
+    try:
+        await app.dp.start_polling(app.bot)
+    finally:
+        if "profile" in app.OPTIONAL and hasattr(app.OPTIONAL["profile"], "stop_listener"):
+            try:
+                await app.OPTIONAL["profile"].stop_listener()
+            except Exception:
+                pass
 
 
 def run():

@@ -724,9 +724,35 @@ CREATE TABLE IF NOT EXISTS ai_pending_actions (
 CREATE INDEX IF NOT EXISTS idx_ai_pending_status ON ai_pending_actions(status);
 """
 
+# v13: Test Telegram profil (Userbot) — faqat qabul qilish va o'rganish (learn_only).
+MIGRATION_13 = """
+CREATE TABLE IF NOT EXISTS profile_watched_chats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL UNIQUE,
+    title TEXT NOT NULL DEFAULT '',
+    chat_type TEXT NOT NULL DEFAULT 'private',
+    mode TEXT NOT NULL DEFAULT 'learn_only',
+    is_enabled BOOLEAN NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_pwc_enabled ON profile_watched_chats(is_enabled, chat_id);
+
+CREATE TABLE IF NOT EXISTS profile_learned_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    sender_label TEXT,
+    message_text TEXT NOT NULL,
+    topic_tag TEXT,
+    learned_summary TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_plm_chat_created ON profile_learned_messages(chat_id, id DESC);
+"""
+
 MIGRATIONS = [
     MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6,
     MIGRATION_7, MIGRATION_8, MIGRATION_9, MIGRATION_10, MIGRATION_11, MIGRATION_12,
+    MIGRATION_13,
 ]
 LAST_MIGRATED_FROM: int | None = None
 

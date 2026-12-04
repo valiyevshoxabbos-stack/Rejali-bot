@@ -41,6 +41,7 @@ def btn(text: str, data: str) -> InlineKeyboardButton:
 def home_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("⏰ Tizim vaqtlari", "sc:home"), btn("🤖 AI Sozlamalari", "ai:settings")],
+        [btn("👤 Profil (Test: O'rganish)", "pf:home")],
         [btn("📍 Joylashuv", "se:loc"), btn("🔔 Eslatmalar", "se:rem")],
         [btn("🧹 Xabarlarni tozalash", "se:clean"), btn("😴 Uyqu", "se:sleep")],
         [btn("⚖️ Vazn", "se:weight"), btn("⏸ Pauza", "se:pause")],

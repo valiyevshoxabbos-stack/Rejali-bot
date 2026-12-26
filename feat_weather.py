@@ -173,8 +173,10 @@ async def cmd_elevation(message: Message):
         )
         return
     val = max(-100, min(5500, int(parts[1])))
-    db.set_setting("elevation", str(val))
+    db.set_system_config("elevation", str(val))
+    db.del_setting("elevation")
     sv.clear_weather_cache()
+    db.clear_api_cache_prefix(("weather_",))
     await messenger.send(f"✅ Balandlik saqlandi: <b>{val} m</b>", "confirm")
 
 

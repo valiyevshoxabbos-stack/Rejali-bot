@@ -36,10 +36,20 @@ def qazo_block() -> str:
 
 
 async def prayer_times_today() -> dict | None:
+    loc = sv.get_location_config()
     try:
-        return await asyncio.to_thread(sv.fetch_prayer_times, sv.get_city(), app.COUNTRY, app.today())
+        return await asyncio.to_thread(sv.fetch_prayer_times, loc["city_name"], app.COUNTRY, app.today())
     except Exception as e:
-        app.log.error(f"Namoz vaqtlarini olishda xatolik: {e}")
+        err_url, status_code, snippet = sv._extract_http_error_details(e, "https://api.aladhan.com/v1/timings")
+        sv.record_prayer_error(
+            url=err_url,
+            city=loc["city_name"],
+            lat=loc.get("lat"),
+            lon=loc.get("lon"),
+            status_code=status_code,
+            error=snippet or str(e),
+        )
+        app.log.error(f"Namoz vaqtlarini olishda xatolik: {sv.format_last_prayer_error(e)}")
         return None
 
 

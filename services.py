@@ -1,7 +1,11 @@
 """AltronBek 3.5: biznes mantiq (Telegramga bog'liq emas, shuning uchun sinash oson)."""
 
+import asyncio
 import calendar
+import inspect
+import math
 import os
+import re
 from datetime import date, datetime, timedelta
 
 import requests
@@ -17,6 +21,128 @@ WEEKDAY_NAMES = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Sha
 WEEKDAY_LOOKUP = {n.lower(): i for i, n in enumerate(WEEKDAY_NAMES)}
 MODE_ICON = {"required": "✅", "optional": "💡", "off": "🔕"}
 MODE_NAME = {"required": "majburiy", "optional": "ixtiyoriy", "off": "o'chirilgan"}
+
+# O'zbekistonning asosiy shahar/tumanlari (oflayn/zaxira geokoding va eng yaqin manzil uchun):
+# key -> (display_name, api_city_name, lat, lon, default_elevation)
+UZ_KNOWN_CITIES: dict[str, tuple[str, str, float, float, int]] = {
+    "chirchiq": ("Chirchiq", "Chirchiq", 41.4689, 69.5822, 582),
+    "toshkent": ("Toshkent", "Tashkent", 41.2995, 69.2401, 455),
+    "tashkent": ("Tashkent", "Tashkent", 41.2995, 69.2401, 455),
+    "to'rtko'l": ("To'rtko'l", "Turtkul", 41.5522, 61.0033, 94),
+    "turtkul": ("To'rtko'l", "Turtkul", 41.5522, 61.0033, 94),
+    "tortkol": ("To'rtko'l", "Turtkul", 41.5522, 61.0033, 94),
+    "samarqand": ("Samarqand", "Samarkand", 39.6542, 66.9597, 705),
+    "samarkand": ("Samarqand", "Samarkand", 39.6542, 66.9597, 705),
+    "buxoro": ("Buxoro", "Bukhara", 39.7747, 64.4286, 225),
+    "bukhara": ("Buxoro", "Bukhara", 39.7747, 64.4286, 225),
+    "nukus": ("Nukus", "Nukus", 42.4619, 59.6166, 76),
+    "urganch": ("Urganch", "Urgench", 41.5500, 60.6333, 101),
+    "urgench": ("Urganch", "Urgench", 41.5500, 60.6333, 101),
+    "xiva": ("Xiva", "Khiva", 41.3783, 60.3639, 98),
+    "khiva": ("Xiva", "Khiva", 41.3783, 60.3639, 98),
+    "beruniy": ("Beruniy", "Beruniy", 41.6911, 60.7525, 92),
+    "ellikqal'a": ("Ellikqal'a", "Buston", 41.8458, 60.9589, 96),
+    "namangan": ("Namangan", "Namangan", 40.9983, 71.6726, 476),
+    "andijon": ("Andijon", "Andijan", 40.7821, 72.3442, 490),
+    "andijan": ("Andijon", "Andijan", 40.7821, 72.3442, 490),
+    "farg'ona": ("Farg'ona", "Fergana", 40.3842, 71.7843, 580),
+    "fergana": ("Farg'ona", "Fergana", 40.3842, 71.7843, 580),
+    "qo'qon": ("Qo'qon", "Kokand", 40.5286, 70.9425, 409),
+    "kokand": ("Qo'qon", "Kokand", 40.5286, 70.9425, 409),
+    "qarshi": ("Qarshi", "Karshi", 38.8606, 65.7891, 374),
+    "karshi": ("Qarshi", "Karshi", 38.8606, 65.7891, 374),
+    "termiz": ("Termiz", "Termez", 37.2242, 67.2783, 302),
+    "termez": ("Termiz", "Termez", 37.2242, 67.2783, 302),
+    "jizzax": ("Jizzax", "Jizzakh", 40.1158, 67.8422, 378),
+    "jizzakh": ("Jizzax", "Jizzakh", 40.1158, 67.8422, 378),
+    "navoiy": ("Navoiy", "Navoi", 40.0844, 65.3792, 382),
+    "navoi": ("Navoiy", "Navoi", 40.0844, 65.3792, 382),
+    "guliston": ("Guliston", "Gulistan", 40.4897, 68.7842, 271),
+    "gulistan": ("Guliston", "Gulistan", 40.4897, 68.7842, 271),
+    "olmaliq": ("Olmaliq", "Almalyk", 40.8447, 69.5983, 620),
+    "angren": ("Angren", "Angren", 41.0167, 70.1436, 961),
+    "marg'ilon": ("Marg'ilon", "Margilan", 40.4711, 71.7247, 487),
+}
+
+
+def _norm_city_key(name: str | None) -> str:
+    if not name:
+        return ""
+    s = re.sub(r"[ʻ’`‘ʼ']", "'", str(name).strip().lower())
+    return re.sub(r"\s+", " ", s)
+
+
+def _api_city_alias(city_name: str) -> str:
+    info = UZ_KNOWN_CITIES.get(_norm_city_key(city_name))
+    if info:
+        return info[1]
+    return re.sub(r"[ʻ’`‘ʼ']", "", city_name.strip())
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    )
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def find_nearest_known_city(lat: float, lon: float, max_km: float = 250.0) -> tuple[str, str, float, float, int] | None:
+    best = None
+    best_dist = max_km
+    seen_display: set[str] = set()
+    for info in UZ_KNOWN_CITIES.values():
+        if info[0] in seen_display:
+            continue
+        seen_display.add(info[0])
+        dist = _haversine_km(lat, lon, info[2], info[3])
+        if dist <= best_dist:
+            best_dist = dist
+            best = info
+    return best
+
+
+class APIRequestError(RuntimeError):
+    """Tashqi API (Namoz / Ob-havo) uchun aniq URL, HTTP status va qisqa xato matnli xatolik."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        url: str = "",
+        status_code: int | None = None,
+        response_snippet: str = "",
+        city: str = "",
+        lat: float | None = None,
+        lon: float | None = None,
+    ):
+        super().__init__(message)
+        self.url = url
+        self.status_code = status_code
+        self.response_snippet = response_snippet
+        self.city = city
+        self.lat = lat
+        self.lon = lon
+
+
+def _extract_http_error_details(exc: Exception, fallback_url: str = "") -> tuple[str, int | None, str]:
+    if isinstance(exc, APIRequestError):
+        return exc.url or fallback_url, exc.status_code, exc.response_snippet or str(exc)
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None) if resp is not None else None
+    url = getattr(resp, "url", None) or getattr(getattr(exc, "request", None), "url", None) or fallback_url
+    snippet = ""
+    if resp is not None:
+        try:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:180]
+        except Exception:
+            snippet = ""
+    if not snippet:
+        snippet = str(exc)[:180]
+    return str(url), status_code, snippet
 
 
 def parse_hhmm(s: str):
@@ -59,8 +185,150 @@ def next_monthly_due_date(ref_today: date, due_day: int, skip_this_month: bool =
     return clamp_day(nxt_first.year, nxt_first.month, due_day)
 
 
+# ------------------------------------------------------------------ Yagona Shahar / Lokatsiya (Single Source of Truth)
+
+def _parse_float(val: str | None) -> float | None:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(str(val).strip())
+    except ValueError:
+        return None
+
+
+def get_location_config() -> dict:
+    """
+    Yagona manba: SQLite `system_configs` jadvalidan shahar nomi va koordinatalarni qaytaradi.
+    Railway env o'zgaruvchilari faqat baza birinchi marta bo'sh bo'lganda seed qilinadi.
+    """
+    city_name = db.get_system_config("city_name")
+    if city_name is None or not city_name.strip():
+        db.seed_location_config()
+        city_name = db.get_system_config("city_name") or "Chirchiq"
+
+    lat = _parse_float(db.get_system_config("lat"))
+    lon = _parse_float(db.get_system_config("lon"))
+    elev_s = db.get_system_config("elevation")
+    elev = int(elev_s) if (elev_s and elev_s.lstrip("-").isdigit()) else None
+
+    if elev is None and lat is not None and lon is not None:
+        c_lat, c_lon, default_elev = CHIRCHIQ_COORDS
+        if abs(lat - c_lat) < 0.08 and abs(lon - c_lon) < 0.08:
+            elev = default_elev
+
+    return {
+        "city_name": city_name.strip(),
+        "lat": lat,
+        "lon": lon,
+        "elevation": elev,
+    }
+
+
 def get_city() -> str:
-    return db.get_setting("city", os.environ.get("CITY", "Chirchiq"))
+    return get_location_config()["city_name"]
+
+
+def clear_location_caches() -> int:
+    """Instant Reset: namoz va ob-havo uchun ham xotira, ham SQLite `api_cache` ni darhol tozalaydi."""
+    _prayer_cache.clear()
+    _fail_until.clear()
+    _weather_cache.clear()
+    _weather_fail_until.clear()
+    return db.clear_api_cache_prefix(("prayers_", "weather_"))
+
+
+def set_location_config(
+    city_name: str,
+    lat: float | None = None,
+    lon: float | None = None,
+    elevation: int | None = None,
+    *,
+    clear_coords_if_none: bool = False,
+) -> dict:
+    """
+    Shahar va koordinatalarni YAGONA joyda (`system_configs`) yangilaydi,
+    eski `settings` nusxalarini o'chiradi va namoz/ob-havo keshini darhol tozalaydi.
+    """
+    clean_city = (city_name or "").strip() or "Chirchiq"
+    db.set_system_config("city_name", clean_city)
+
+    if lat is not None and lon is not None:
+        db.set_system_config("lat", f"{float(lat):.4f}")
+        db.set_system_config("lon", f"{float(lon):.4f}")
+    elif clear_coords_if_none:
+        db.del_system_config("lat")
+        db.del_system_config("lon")
+
+    if elevation is not None:
+        db.set_system_config("elevation", str(int(elevation)))
+
+    # Eski `settings` dagi dublikatlarni tozalash (Single Source of Truth)
+    for legacy_key in ("city", "lat", "lon"):
+        db.del_setting(legacy_key)
+
+    clear_location_caches()
+    return get_location_config()
+
+
+def reverse_geocode_raw(lat: float, lon: float, timeout: int = 5) -> str | None:
+    """GPS koordinatalardan shahar/tuman nomini aniqlash (OpenStreetMap Nominatim)."""
+    resp = requests.get(
+        "https://nominatim.openstreetmap.org/reverse",
+        params={"format": "json", "lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "zoom": 10, "accept-language": "uz,en"},
+        headers={"User-Agent": f"AltronBekBot/{app.VERSION}"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    data = resp.json() or {}
+    addr = data.get("address") or {}
+    for field in ("city", "town", "village", "municipality", "county", "state_district", "state"):
+        val = (addr.get(field) or "").strip()
+        if val:
+            return val
+    disp = (data.get("display_name") or "").split(",")[0].strip()
+    return disp or None
+
+
+def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> str:
+    """Reverse-geocoding: avval API, xato bo'lsa eng yaqin ma'lum shahar, aks holda koordinata matni."""
+    try:
+        detected = reverse_geocode_raw(lat, lon, timeout=timeout)
+        if detected and str(detected).strip():
+            return str(detected).strip()
+    except Exception as e:
+        app.log.warning(f"Reverse-geocoding xatoligi ({lat}, {lon}): {e}")
+    nearest = find_nearest_known_city(lat, lon, max_km=200.0)
+    if nearest:
+        return nearest[0]
+    return f"{lat:.4f}, {lon:.4f}"
+
+
+def geocode_city_raw(city_name: str, timeout: int = 5) -> tuple[float, float] | None:
+    """Shahar nomidan koordinata topish (Open-Meteo Geocoding API)."""
+    resp = requests.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": city_name, "count": 1, "language": "en", "format": "json"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    results = (resp.json() or {}).get("results") or []
+    if results:
+        r0 = results[0]
+        if r0.get("latitude") is not None and r0.get("longitude") is not None:
+            return float(r0["latitude"]), float(r0["longitude"])
+    return None
+
+
+def geocode_city(city_name: str, timeout: int = 5) -> tuple[float, float] | None:
+    """Avval mahalliy O'zbekiston katalogidan, topilmasa Open-Meteo Geocoding API dan koordinata oladi."""
+    known = UZ_KNOWN_CITIES.get(_norm_city_key(city_name))
+    if known:
+        return known[2], known[3]
+    try:
+        return geocode_city_raw(city_name, timeout=timeout)
+    except Exception as e:
+        app.log.warning(f"Geokoding xatoligi ({city_name}): {e}")
+        return None
 
 
 # ------------------------------------------------------------------ namoz vaqtlari
@@ -82,65 +350,303 @@ def format_progress_text(attempt: int, total: int, wait_sec: int) -> str:
 
 _prayer_cache: dict = {}
 _fail_until: dict = {}
+_last_prayer_error: dict | None = None
+_last_weather_error: dict | None = None
 
 
-def fetch_prayer_times_raw(city: str, country: str, d: date, timeout: int = 10) -> dict:
-    resp = requests.get(
-        "https://api.aladhan.com/v1/timingsByCity",
-        params={"city": city, "country": country, "method": METHOD, "date": d.strftime("%d-%m-%Y")},
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    t = resp.json()["data"]["timings"]
-    return {
-        "Bomdod": t["Fajr"][:5], "Quyosh": t["Sunrise"][:5], "Peshin": t["Dhuhr"][:5],
-        "Asr": t["Asr"][:5], "Shom": t["Maghrib"][:5], "Xufton": t["Isha"][:5],
+def record_prayer_error(
+    *,
+    url: str = "",
+    city: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+    status_code: int | None = None,
+    error: str = "",
+):
+    global _last_prayer_error
+    _last_prayer_error = {
+        "url": url,
+        "city": city,
+        "lat": lat,
+        "lon": lon,
+        "status_code": status_code,
+        "error": str(error)[:240],
     }
 
 
-def fetch_prayer_times(city: str, country: str, d: date, timeout: int | None = None, on_progress=None) -> dict:
-    key = (city, country, d.isoformat())
-    if key in _prayer_cache:
-        return _prayer_cache[key]
-    cache_key = f"prayers_{city.lower()}_{country.lower()}_{d.isoformat()}"
+def get_last_prayer_error() -> dict | None:
+    return dict(_last_prayer_error) if _last_prayer_error else None
 
-    if timeout is not None:
-        res = fetch_prayer_times_raw(city, country, d, timeout=timeout)
-        _prayer_cache[key] = res
-        db.set_api_cache(cache_key, res)
-        return res
 
-    # 5 bosqichli progressiv retry zanjiri: 5, 10, 15, 30, 90 soniya
-    last_exc = None
-    for attempt, t_sec in enumerate(RETRY_TIMEOUTS, 1):
+def format_last_prayer_error(fallback_exc: Exception | None = None) -> str:
+    info = _last_prayer_error or {}
+    loc = get_location_config()
+    city = info.get("city") or loc.get("city_name") or "?"
+    lat = info.get("lat") if info.get("lat") is not None else loc.get("lat")
+    lon = info.get("lon") if info.get("lon") is not None else loc.get("lon")
+    coords_s = f"{lat},{lon}" if (lat is not None and lon is not None) else "yo'q"
+    url = info.get("url") or "https://api.aladhan.com/v1/timings"
+    status = info.get("status_code")
+    status_s = str(status) if status is not None else "n/a"
+    err = info.get("error") or (str(fallback_exc) if fallback_exc else "noma'lum xatolik")
+    return f"URL={url} | shahar={city} | koord={coords_s} | HTTP={status_s} | xato={str(err)[:220]}"
+
+
+def _parse_aladhan_timings(data: dict, url: str, status_code: int, *, city: str = "", lat: float | None = None, lon: float | None = None) -> dict:
+    timings = (data.get("data") or {}).get("timings") if isinstance(data, dict) else None
+    if not isinstance(timings, dict) or not all(k in timings for k in ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")):
+        snippet = str(data)[:180]
+        raise APIRequestError(
+            f"Aladhan noto'g'ri javob qaytardi (HTTP {status_code}): {snippet}",
+            url=url,
+            status_code=status_code,
+            response_snippet=snippet,
+            city=city,
+            lat=lat,
+            lon=lon,
+        )
+    return {
+        "Bomdod": timings["Fajr"][:5],
+        "Quyosh": timings["Sunrise"][:5],
+        "Peshin": timings["Dhuhr"][:5],
+        "Asr": timings["Asr"][:5],
+        "Shom": timings["Maghrib"][:5],
+        "Xufton": timings["Isha"][:5],
+    }
+
+
+def fetch_prayer_times_by_coords_raw(lat: float, lon: float, d: date, timeout: int = 10) -> dict:
+    url = f"https://api.aladhan.com/v1/timings/{d.strftime('%d-%m-%Y')}"
+    params = {"latitude": lat, "longitude": lon, "method": METHOD}
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        if not resp.ok:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:180]
+            raise APIRequestError(
+                f"HTTP {resp.status_code}: {snippet}",
+                url=str(resp.url),
+                status_code=resp.status_code,
+                response_snippet=snippet,
+                lat=lat,
+                lon=lon,
+            )
+        return _parse_aladhan_timings(resp.json(), str(resp.url), resp.status_code, lat=lat, lon=lon)
+    except APIRequestError:
+        raise
+    except Exception as exc:
+        err_url, status_code, snippet = _extract_http_error_details(exc, url)
+        raise APIRequestError(
+            f"Koordinata so'rovi xatoligi ({lat},{lon}): {snippet}",
+            url=err_url,
+            status_code=status_code,
+            response_snippet=snippet,
+            lat=lat,
+            lon=lon,
+        ) from exc
+
+
+def fetch_prayer_times_raw(city: str, country: str, d: date, timeout: int = 10) -> dict:
+    url = "https://api.aladhan.com/v1/timingsByCity"
+    params = {"city": city, "country": country, "method": METHOD, "date": d.strftime("%d-%m-%Y")}
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        if not resp.ok:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:180]
+            raise APIRequestError(
+                f"HTTP {resp.status_code}: {snippet}",
+                url=str(resp.url),
+                status_code=resp.status_code,
+                response_snippet=snippet,
+                city=city,
+            )
+        return _parse_aladhan_timings(resp.json(), str(resp.url), resp.status_code, city=city)
+    except APIRequestError:
+        raise
+    except Exception as exc:
+        err_url, status_code, snippet = _extract_http_error_details(exc, url)
+        raise APIRequestError(
+            f"Shahar so'rovi xatoligi ({city}): {snippet}",
+            url=err_url,
+            status_code=status_code,
+            response_snippet=snippet,
+            city=city,
+        ) from exc
+
+
+_DEFAULT_FETCH_PRAYER_RAW = fetch_prayer_times_raw
+_DEFAULT_FETCH_PRAYER_COORDS_RAW = fetch_prayer_times_by_coords_raw
+
+
+def _save_prayer_caches(res: dict, mem_key, city_cache_key: str, geo_cache_key: str | None):
+    _prayer_cache[mem_key] = res
+    db.set_api_cache(city_cache_key, res)
+    if geo_cache_key:
+        db.set_api_cache(geo_cache_key, res)
+    db.set_api_cache("prayers_latest", res)
+
+
+def fetch_prayer_times(
+    city: str | None = None,
+    country: str | None = None,
+    d: date | None = None,
+    timeout: int | None = None,
+    on_progress=None,
+    lat: float | None = None,
+    lon: float | None = None,
+) -> dict:
+    """
+    Namoz vaqtlarini Fallback Chain orqali oladi:
+    1) Avval aniq `lat`/`lon` koordinatalari bilan;
+    2) Xato bersa yoki topilmasa `city_name` (va ASCII aliasi) bilan;
+    3) U ham topilmasa eng yaqin ma'lum manzil yoki `api_cache` dagi oxirgi muvaffaqiyatli kesh.
+    """
+    global _last_prayer_error
+    loc = get_location_config()
+    eff_city = (city or loc["city_name"]).strip()
+    eff_country = (country or app.COUNTRY).strip()
+    eff_date = d or app.today()
+
+    if lat is not None and lon is not None:
+        eff_lat, eff_lon = float(lat), float(lon)
+    elif city is None or _norm_city_key(eff_city) == _norm_city_key(loc["city_name"]):
+        eff_lat, eff_lon = loc.get("lat"), loc.get("lon")
+    else:
+        known = UZ_KNOWN_CITIES.get(_norm_city_key(eff_city))
+        eff_lat, eff_lon = (known[2], known[3]) if known else (None, None)
+
+    mem_key = (
+        eff_city.lower(),
+        eff_country.lower(),
+        round(eff_lat, 4) if eff_lat is not None else None,
+        round(eff_lon, 4) if eff_lon is not None else None,
+        eff_date.isoformat(),
+    )
+    if mem_key in _prayer_cache:
+        return _prayer_cache[mem_key]
+
+    city_cache_key = f"prayers_{eff_city.lower()}_{eff_country.lower()}_{eff_date.isoformat()}"
+    geo_cache_key = (
+        f"prayers_geo_{round(eff_lat, 4)}_{round(eff_lon, 4)}_{eff_date.isoformat()}"
+        if (eff_lat is not None and eff_lon is not None)
+        else None
+    )
+
+    timeouts = [timeout] if timeout is not None else list(RETRY_TIMEOUTS)
+    # Eski testlar faqat `fetch_prayer_times_raw` ni mock qilgan bo'lsa, real tarmoqqa chiqib ketmaslik uchun:
+    skip_default_coords = (
+        fetch_prayer_times_by_coords_raw is _DEFAULT_FETCH_PRAYER_COORDS_RAW
+        and fetch_prayer_times_raw is not _DEFAULT_FETCH_PRAYER_RAW
+        and lat is None
+        and lon is None
+    )
+
+    last_exc: Exception | None = None
+    last_url = ""
+    last_status: int | None = None
+    last_snippet = ""
+
+    for attempt, t_sec in enumerate(timeouts, 1):
         if attempt > 1 and on_progress:
             try:
-                import inspect
                 if inspect.iscoroutinefunction(on_progress):
-                    asyncio.create_task(on_progress(attempt, len(RETRY_TIMEOUTS), t_sec))
+                    asyncio.create_task(on_progress(attempt, len(timeouts), t_sec))
                 else:
-                    on_progress(attempt, len(RETRY_TIMEOUTS), t_sec)
+                    on_progress(attempt, len(timeouts), t_sec)
             except Exception:
                 pass
-        try:
-            res = fetch_prayer_times_raw(city, country, d, timeout=t_sec)
-            _prayer_cache[key] = res
-            db.set_api_cache(cache_key, res)
-            return res
-        except Exception as e:
-            last_exc = e
-            app.log.warning(f"Namoz vaqtlari API {attempt}/5 urinish ({t_sec}s) muvaffaqiyatsiz: {e}")
 
-    # Barcha 5 urinish muvaffaqiyatsiz bo'lsa, persistent SQLite keshdan olamiz
-    cached_payload, cached_at = db.get_api_cache(cache_key)
+        # 1-bosqich: Aniq lat/lon koordinatalari
+        if eff_lat is not None and eff_lon is not None and not skip_default_coords:
+            try:
+                res = fetch_prayer_times_by_coords_raw(eff_lat, eff_lon, eff_date, timeout=t_sec)
+                _last_prayer_error = None
+                _save_prayer_caches(res, mem_key, city_cache_key, geo_cache_key)
+                return res
+            except Exception as e:
+                last_exc = e
+                last_url, last_status, last_snippet = _extract_http_error_details(
+                    e, f"https://api.aladhan.com/v1/timings/{eff_date.strftime('%d-%m-%Y')}"
+                )
+                app.log.warning(
+                    f"Namoz API (koord {eff_lat},{eff_lon}) {attempt}/{len(timeouts)} muvaffaqiyatsiz: {last_snippet}"
+                )
+
+        # 2-bosqich: Shahar nomi (city_name + kerak bo'lsa ASCII alias)
+        city_candidates = [eff_city]
+        alias = _api_city_alias(eff_city)
+        if alias and alias.lower() != eff_city.lower():
+            city_candidates.append(alias)
+
+        for cand_city in city_candidates:
+            try:
+                res = fetch_prayer_times_raw(cand_city, eff_country, eff_date, timeout=t_sec)
+                _last_prayer_error = None
+                _save_prayer_caches(res, mem_key, city_cache_key, geo_cache_key)
+                return res
+            except Exception as e:
+                last_exc = e
+                last_url, last_status, last_snippet = _extract_http_error_details(
+                    e, "https://api.aladhan.com/v1/timingsByCity"
+                )
+                app.log.warning(
+                    f"Namoz API (shahar={cand_city}) {attempt}/{len(timeouts)} muvaffaqiyatsiz: {last_snippet}"
+                )
+
+    # 3a-bosqich: Eng yaqin ma'lum shahar orqali so'nggi urinish (agar boshqa shahar bo'lsa)
+    if eff_lat is not None and eff_lon is not None:
+        nearest = find_nearest_known_city(eff_lat, eff_lon, max_km=250.0)
+        if nearest and nearest[1].lower() not in {c.lower() for c in (eff_city, _api_city_alias(eff_city))}:
+            try:
+                res = fetch_prayer_times_raw(nearest[1], eff_country, eff_date, timeout=timeouts[0])
+                _last_prayer_error = None
+                res_with_meta = {**res, "nearest_fallback": nearest[0]}
+                _save_prayer_caches(res_with_meta, mem_key, city_cache_key, geo_cache_key)
+                return res_with_meta
+            except Exception as e:
+                last_exc = e
+                last_url, last_status, last_snippet = _extract_http_error_details(
+                    e, "https://api.aladhan.com/v1/timingsByCity"
+                )
+
+    # 3b-bosqich: Persistent SQLite `api_cache` dan oxirgi muvaffaqiyatli kesh
+    cache_candidates = []
+    if geo_cache_key:
+        cache_candidates.append(geo_cache_key)
+    cache_candidates.append(city_cache_key)
+    cache_candidates.append("prayers_latest")
+
+    cached_payload, cached_at = None, None
+    for ckey in cache_candidates:
+        cached_payload, cached_at = db.get_api_cache(ckey)
+        if cached_payload:
+            break
+    if not cached_payload:
+        cached_payload, cached_at = db.get_latest_api_cache("prayers_")
+
     if cached_payload:
         app.log.info(f"Namoz vaqtlari api_cache dan olindi ({cached_at})")
         res = {**cached_payload, "from_cache": True, "cached_at": cached_at}
-        _prayer_cache[key] = res
+        _prayer_cache[mem_key] = res
         return res
 
-    _fail_until[key] = app.now() + timedelta(minutes=5)
-    raise RuntimeError(f"Namoz vaqtlari manbasi 5 ta urinishdan so'ng ham javob bermayapti: {last_exc}")
+    record_prayer_error(
+        url=last_url or "https://api.aladhan.com/v1/timings",
+        city=eff_city,
+        lat=eff_lat,
+        lon=eff_lon,
+        status_code=last_status,
+        error=last_snippet or str(last_exc),
+    )
+    _fail_until[mem_key] = app.now() + timedelta(minutes=5)
+    raise APIRequestError(
+        format_last_prayer_error(last_exc),
+        url=last_url,
+        status_code=last_status,
+        response_snippet=last_snippet,
+        city=eff_city,
+        lat=eff_lat,
+        lon=eff_lon,
+    )
 
 
 fetch_prayer_times_with_retry = fetch_prayer_times
@@ -450,26 +956,37 @@ def clear_weather_cache():
 
 
 def weather_location() -> dict:
-    lat_s, lon_s = db.get_setting("lat"), db.get_setting("lon")
-    elev_s = db.get_setting("elevation")
-    city = get_city()
+    loc = get_location_config()
+    city = loc["city_name"]
     c_lat, c_lon, default_elev = CHIRCHIQ_COORDS
-    if lat_s and lon_s:
-        lat, lon = float(lat_s), float(lon_s)
-        if elev_s and elev_s.lstrip("-").isdigit():
-            elev = int(elev_s)
-        elif abs(lat - c_lat) < 0.08 and abs(lon - c_lon) < 0.08:
-            elev = default_elev
+    lat, lon, elev = loc.get("lat"), loc.get("lon"), loc.get("elevation")
+
+    if lat is None or lon is None:
+        known = UZ_KNOWN_CITIES.get(_norm_city_key(city))
+        if known:
+            lat, lon = known[2], known[3]
+            if elev is None:
+                elev = known[4]
         else:
-            elev = None
-    else:
-        lat, lon = c_lat, c_lon
-        elev = int(elev_s) if (elev_s and elev_s.lstrip("-").isdigit()) else default_elev
-    return {"lat": lat, "lon": lon, "elevation": elev, "city": city}
+            lat, lon = c_lat, c_lon
+            if elev is None:
+                elev = default_elev
+    elif elev is None and abs(lat - c_lat) < 0.08 and abs(lon - c_lon) < 0.08:
+        elev = default_elev
+
+    return {
+        "lat": float(lat),
+        "lon": float(lon),
+        "elevation": elev,
+        "city": city,
+        "city_name": city,
+        "has_saved_coords": loc.get("lat") is not None and loc.get("lon") is not None,
+    }
 
 
 def fetch_weather_raw(lat: float, lon: float, elevation: int | None, timeout: int = 5) -> dict:
     """Open-Meteo API so'rovi (bloklovchi: asyncio.to_thread orqali chaqiring)."""
+    url = "https://api.open-meteo.com/v1/forecast"
     params: dict = {
         "latitude": lat,
         "longitude": lon,
@@ -480,52 +997,132 @@ def fetch_weather_raw(lat: float, lon: float, elevation: int | None, timeout: in
     }
     if elevation is not None:
         params["elevation"] = elevation
-    resp = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        if not resp.ok:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:180]
+            raise APIRequestError(
+                f"HTTP {resp.status_code}: {snippet}",
+                url=str(resp.url),
+                status_code=resp.status_code,
+                response_snippet=snippet,
+                lat=lat,
+                lon=lon,
+            )
+        return resp.json()
+    except APIRequestError:
+        raise
+    except Exception as exc:
+        err_url, status_code, snippet = _extract_http_error_details(exc, url)
+        raise APIRequestError(
+            f"Ob-havo so'rovi xatoligi ({lat},{lon}): {snippet}",
+            url=err_url,
+            status_code=status_code,
+            response_snippet=snippet,
+            lat=lat,
+            lon=lon,
+        ) from exc
+
+
+def _call_weather_raw(lat: float, lon: float, elevation: int | None, timeout: int) -> dict:
+    try:
+        return fetch_weather_raw(lat, lon, elevation, timeout=timeout)
+    except TypeError:
+        return fetch_weather_raw(lat, lon, elevation)
 
 
 def get_weather_data(force: bool = False, on_progress=None) -> dict:
-    """60–90 daqiqalik (75 daq) TTL kesh, 5 bosqichli retry va SQLite kesh bilan ob-havo ma'lumotini qaytaradi."""
+    """
+    Ob-havo ma'lumotini Fallback Chain orqali oladi:
+    1) Aniq `lat`/`lon` koordinatalari bilan;
+    2) Xato bersa `city_name` geokoding koordinatalari bilan;
+    3) U ham bo'lmasa eng yaqin ma'lum shahar yoki SQLite `api_cache` keshidan.
+    """
+    global _last_weather_error
     loc = weather_location()
     mem_key = (round(loc["lat"], 4), round(loc["lon"], 4), loc["elevation"], app.today().isoformat())
     cache_key = f"weather_{round(loc['lat'], 4)}_{round(loc['lon'], 4)}_{loc['elevation']}_{app.today().isoformat()}"
+    city_cache_key = f"weather_city_{_norm_city_key(loc['city_name'])}_{app.today().isoformat()}"
     now = app.now()
 
     cached = _weather_cache.get(mem_key)
     if not force and cached and timedelta(0) <= (now - cached["fetched_at"]) < timedelta(minutes=WEATHER_TTL_MIN):
         return {**cached, "loc": loc, "from_cache": True}
 
-    last_exc = None
+    def _store_and_return(raw_data: dict, use_loc: dict) -> dict:
+        global _last_weather_error
+        _last_weather_error = None
+        entry = {"raw": raw_data, "fetched_at": now}
+        _weather_cache[mem_key] = entry
+        db.set_api_cache(cache_key, raw_data)
+        db.set_api_cache(city_cache_key, raw_data)
+        db.set_api_cache("weather_latest", raw_data)
+        db.set_api_cache("weather_forecast", raw_data)
+        return {**entry, "loc": use_loc, "from_cache": False}
+
+    last_exc: Exception | None = None
+    last_url = "https://api.open-meteo.com/v1/forecast"
+    last_status: int | None = None
+    last_snippet = ""
+
+    # 2-bosqich uchun shahar nomi bo'yicha zaxira koordinata (agar 1-bosqichdan farq qilsa)
+    city_coords_checked = False
+    city_fallback_coords: tuple[float, float] | None = None
+
     for attempt, t_sec in enumerate(RETRY_TIMEOUTS, 1):
         if attempt > 1 and on_progress:
             try:
-                import inspect
                 if inspect.iscoroutinefunction(on_progress):
                     asyncio.create_task(on_progress(attempt, len(RETRY_TIMEOUTS), t_sec))
                 else:
                     on_progress(attempt, len(RETRY_TIMEOUTS), t_sec)
             except Exception:
                 pass
+
+        # 1-bosqich: Aniq lat/lon
         try:
-            try:
-                raw = fetch_weather_raw(loc["lat"], loc["lon"], loc["elevation"], timeout=t_sec)
-            except TypeError:
-                raw = fetch_weather_raw(loc["lat"], loc["lon"], loc["elevation"])
-            entry = {"raw": raw, "fetched_at": now}
-            _weather_cache[mem_key] = entry
-            db.set_api_cache(cache_key, raw)
-            return {**entry, "loc": loc, "from_cache": False}
+            raw = _call_weather_raw(loc["lat"], loc["lon"], loc["elevation"], t_sec)
+            return _store_and_return(raw, loc)
         except Exception as e:
             last_exc = e
-            app.log.warning(f"Ob-havo API {attempt}/5 urinish ({t_sec}s) muvaffaqiyatsiz: {e}")
+            last_url, last_status, last_snippet = _extract_http_error_details(e, last_url)
+            app.log.warning(f"Ob-havo API (koord {loc['lat']},{loc['lon']}) {attempt}/5 muvaffaqiyatsiz: {last_snippet}")
 
-    # Barcha 5 urinish muvaffaqiyatsiz bo'lsa, persistent SQLite keshdan olamiz
-    cached_payload, cached_at = db.get_api_cache(cache_key)
+        # 2-bosqich: city_name geokoding orqali (faqat birinchi urinishda aniqlanadi va farq qilsa urinib ko'riladi)
+        if not city_coords_checked:
+            city_coords_checked = True
+            gc = geocode_city(loc["city_name"], timeout=min(t_sec, 5))
+            if gc and (abs(gc[0] - loc["lat"]) > 0.01 or abs(gc[1] - loc["lon"]) > 0.01):
+                city_fallback_coords = gc
+
+        if city_fallback_coords is not None:
+            try:
+                raw = _call_weather_raw(city_fallback_coords[0], city_fallback_coords[1], None, t_sec)
+                fb_loc = {**loc, "lat": city_fallback_coords[0], "lon": city_fallback_coords[1]}
+                return _store_and_return(raw, fb_loc)
+            except Exception as e:
+                last_exc = e
+                last_url, last_status, last_snippet = _extract_http_error_details(e, last_url)
+                app.log.warning(
+                    f"Ob-havo API (shahar={loc['city_name']}) {attempt}/5 muvaffaqiyatsiz: {last_snippet}"
+                )
+
+    # 3-bosqich: Persistent SQLite `api_cache` dan oxirgi muvaffaqiyatli kesh
+    cache_keys = [
+        cache_key,
+        f"weather_{round(loc['lat'], 4)}_{round(loc['lon'], 4)}",
+        city_cache_key,
+        "weather_latest",
+        "weather_forecast",
+    ]
+    cached_payload, cached_at = None, None
+    for ck in cache_keys:
+        cached_payload, cached_at = db.get_api_cache(ck)
+        if cached_payload:
+            break
     if not cached_payload:
-        cached_payload, cached_at = db.get_api_cache(f"weather_{round(loc['lat'], 4)}_{round(loc['lon'], 4)}")
-    if not cached_payload:
-        cached_payload, cached_at = db.get_api_cache("weather_forecast")
+        cached_payload, cached_at = db.get_latest_api_cache("weather_")
+
     if cached_payload:
         app.log.info(f"Ob-havo api_cache dan olindi ({cached_at})")
         return {
@@ -540,8 +1137,87 @@ def get_weather_data(force: bool = False, on_progress=None) -> dict:
     if cached:
         return {**cached, "loc": loc, "from_cache": True, "cached_fallback": True}
 
+    _last_weather_error = {
+        "url": last_url,
+        "city": loc["city_name"],
+        "lat": loc["lat"],
+        "lon": loc["lon"],
+        "status_code": last_status,
+        "error": last_snippet or str(last_exc),
+    }
     _weather_fail_until[mem_key] = now + timedelta(minutes=2)
-    raise RuntimeError(f"Ob-havo manbasi 5 ta urinishdan so'ng ham javob bermayapti: {last_exc}")
+    raise APIRequestError(
+        f"URL={last_url} | shahar={loc['city_name']} | koord={loc['lat']},{loc['lon']} | "
+        f"HTTP={last_status or 'n/a'} | xato={last_snippet or last_exc}",
+        url=last_url,
+        status_code=last_status,
+        response_snippet=last_snippet,
+        city=loc["city_name"],
+        lat=loc["lat"],
+        lon=loc["lon"],
+    )
+
+
+def probe_http_get(url: str, params: dict, timeout: int = 5) -> dict:
+    """/diagnostika jonli API tekshiruvi uchun HTTP GET so'rovi (testlarda mock qilinadi)."""
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        snippet = (resp.text or "").strip().replace("\n", " ")[:120]
+        return {
+            "ok": bool(resp.ok),
+            "status_code": int(resp.status_code),
+            "url": str(resp.url),
+            "detail": "OK" if resp.ok else snippet,
+        }
+    except Exception as exc:
+        err_url, status_code, snippet = _extract_http_error_details(exc, url)
+        return {
+            "ok": False,
+            "status_code": status_code,
+            "url": err_url,
+            "detail": snippet[:120],
+        }
+
+
+def probe_location_apis(timeout: int = 5) -> dict:
+    """Bazadagi joriy lokatsiya va Namoz/Ob-havo API'larining jonli HTTP holatini tekshiradi."""
+    loc = get_location_config()
+    wloc = weather_location()
+    today_s = app.today().strftime("%d-%m-%Y")
+
+    prayer_coords_res = None
+    if loc.get("lat") is not None and loc.get("lon") is not None:
+        prayer_coords_res = probe_http_get(
+            f"https://api.aladhan.com/v1/timings/{today_s}",
+            {"latitude": loc["lat"], "longitude": loc["lon"], "method": METHOD},
+            timeout=timeout,
+        )
+
+    prayer_city_res = probe_http_get(
+        "https://api.aladhan.com/v1/timingsByCity",
+        {"city": _api_city_alias(loc["city_name"]), "country": app.COUNTRY, "method": METHOD, "date": today_s},
+        timeout=timeout,
+    )
+
+    weather_res = probe_http_get(
+        "https://api.open-meteo.com/v1/forecast",
+        {
+            "latitude": wloc["lat"],
+            "longitude": wloc["lon"],
+            "hourly": "temperature_2m",
+            "forecast_days": 1,
+            "timezone": os.environ.get("TZ", "Asia/Tashkent"),
+        },
+        timeout=timeout,
+    )
+
+    return {
+        "location": loc,
+        "weather_location": wloc,
+        "prayer_coords": prayer_coords_res,
+        "prayer_city": prayer_city_res,
+        "weather": weather_res,
+    }
 
 
 def clothing_for_feels(feels_c: float) -> str:

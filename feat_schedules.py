@@ -435,18 +435,21 @@ def schedule_system_jobs(prayer_times: dict | None = None, d: date | None = None
             job.remove()
 
     for sched in list_system_schedules():
-        key = sched["key"]
-        if key in ("uni_bag_pack", "uni_leave"):
-            continue
-        jid = _job_id_for_system_key(key)
-        if not int(sched["is_enabled"]):
-            existing = app.scheduler.get_job(jid)
-            if existing:
-                existing.remove()
-            continue
-        run_dt = resolve_schedule_time(sched, target_d, prayer_times=prayer_times)
-        if run_dt and run_dt > now:
-            app.schedule_job(run_dt, _run_system_schedule, [key], jid)
+        try:
+            key = sched["key"]
+            if key in ("uni_bag_pack", "uni_leave"):
+                continue
+            jid = _job_id_for_system_key(key)
+            if not int(sched["is_enabled"]):
+                existing = app.scheduler.get_job(jid)
+                if existing:
+                    existing.remove()
+                continue
+            run_dt = resolve_schedule_time(sched, target_d, prayer_times=prayer_times)
+            if run_dt and run_dt > now:
+                app.schedule_job(run_dt, _run_system_schedule, [key], jid)
+        except Exception as e:
+            app.log.warning(f"System schedule '{sched.get('key')}' rejalashtirishda xatolik: {e}")
 
 
 async def reschedule_single_system_job(key: str, prayer_times: dict | None = None):

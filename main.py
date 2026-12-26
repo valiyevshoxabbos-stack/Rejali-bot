@@ -24,7 +24,7 @@ CORE = [
     "menu", "schedules", "reminders", "qazo", "sleep", "birthdays", "weight",
     "stats", "settings", "cleanup", "summary", "status", "restore",
 ]
-OPTIONAL = ["weather", "calculator", "challenges", "finance", "market", "health", "education", "uni", "ai", "profile"]
+OPTIONAL = ["weather", "calculator", "challenges", "finance", "market", "health", "education", "uni", "ai", "profile", "patch"]
 
 CHANGELOGS: dict[str, str] = {
     "3.6": (
@@ -105,6 +105,7 @@ COMMANDS = [
     ("salomatlik", "Salomatlik va dorixona markazi"),
     ("dorixona", "Uy aptechkasi"),
     ("diagnostika", "Tizim diagnostikasi"),
+    ("qaytarish", "Oxirgi kod o'zgarishini qaytarish"),
     ("narx", "Mahsulot narxi va joylar tahlili"),
     ("obhavo", "Ob-havo va kiyim tavsiyasi"),
     ("hisob", "Xarajatlar kalkulyatori"),
@@ -226,7 +227,8 @@ def setup():
         exc = event.exception
         err_type = type(exc).__name__
         err_msg = str(exc)
-        if "message is not modified" in err_msg.lower():
+        if db.is_ignorable_telegram_error(err_type, err_msg):
+            app.log.warning(f"Vaqtinchalik/mayda Telegram xatosi (warning): {err_type}: {err_msg[:200]}")
             return True
 
         tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))

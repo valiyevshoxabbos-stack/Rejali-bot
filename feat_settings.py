@@ -4,6 +4,7 @@ ma'lumotlar (zaxira, tiklash, CSV eksport, hammasini o'chirish).
 Xabarlarni tozalash ekrani feat_cleanup.py da, zaxiradan tiklash oqimi feat_restore.py da.
 """
 
+import asyncio
 import csv
 import io
 import os
@@ -143,6 +144,7 @@ def render_diagnostics() -> tuple[str, InlineKeyboardMarkup]:
         )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn("📍 Lokatsiya va API ni tekshirish", "diag:loc_api")],
         [btn(f"⚠️ Xatolar jurnali ({total_errs} ta)", "diag:errs:0")],
         [btn("🔄 Bugungi eslatmalarni qayta yuklash", "diag:reload")],
         [btn("💾 Zaxira nusxa olish", "diag:bk")],
@@ -181,6 +183,44 @@ async def cb_diag_bk(cb: CallbackQuery):
     await send_backup("💾 Diagnostika: SQLite zaxira nusxasi")
 
 
+def _fmt_probe_line(label: str, res: dict | None) -> str:
+    if res is None:
+        return f"• {label}: <i>koordinata kiritilmagan</i>"
+    icon = "✅" if res.get("ok") else "❌"
+    code = res.get("status_code")
+    code_s = f"HTTP {code}" if code is not None else "tarmoq xatosi"
+    detail = app.esc(str(res.get("detail") or "")[:90])
+    return f"• {label}: {icon} <code>{code_s}</code>" + (f" — <i>{detail}</i>" if not res.get("ok") and detail else "")
+
+
+@router.callback_query(F.data == "diag:loc_api")
+async def cb_diag_loc_api(cb: CallbackQuery):
+    await cb.answer("Lokatsiya va API holati tekshirilmoqda...")
+    probe = await asyncio.to_thread(sv.probe_location_apis)
+    loc = probe["location"]
+    coords_s = (
+        f"<code>{loc['lat']}, {loc['lon']}</code>"
+        if (loc.get("lat") is not None and loc.get("lon") is not None)
+        else "<i>kiritilmagan (shahar nomi ishlatiladi)</i>"
+    )
+    lines = [
+        "📍 <b>Lokatsiya va API Jonli Tekshiruvi</b>\n",
+        f"🏙 <b>Bazadagi shahar (system_configs):</b> <b>{app.esc(loc['city_name'])}</b>",
+        f"🧭 <b>Koordinata:</b> {coords_s}",
+        "",
+        "🌐 <b>Jonli HTTP holati:</b>",
+        _fmt_probe_line("Namoz API (koordinata)", probe.get("prayer_coords")),
+        _fmt_probe_line("Namoz API (shahar nomi)", probe.get("prayer_city")),
+        _fmt_probe_line("Ob-havo API (Open-Meteo)", probe.get("weather")),
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🔄 Qayta tekshirish", "diag:loc_api")],
+        [btn("📍 Joylashuvni o'zgartirish", "se:loc")],
+        [btn("⬅️ Diagnostikaga qaytish", "se:diag")],
+    ])
+    await cb.message.edit_text("\n".join(lines), reply_markup=messenger.with_delete(kb))
+
+
 @router.callback_query(F.data.startswith("diag:errs:"))
 async def cb_diag_errors(cb: CallbackQuery):
     offset = int(cb.data.split(":")[2])
@@ -209,11 +249,38 @@ async def cb_diag_errors(cb: CallbackQuery):
         kb_rows.append(nav)
 
     if total > 0:
+        kb_rows.append([btn("🤖 AI bilan tahlil qilish", "diag:ai_analyze")])
         kb_rows.append([btn("🧹 Jurnalni tozalash", "diag:clear_errs")])
     kb_rows.append([btn("⬅️ Diagnostikaga qaytish", "se:diag")])
 
     await cb.answer()
     await cb.message.edit_text("\n".join(lines), reply_markup=messenger.with_delete(InlineKeyboardMarkup(inline_keyboard=kb_rows)))
+
+
+@router.callback_query(F.data == "diag:ai_analyze")
+async def cb_diag_ai_analyze(cb: CallbackQuery):
+    await cb.answer("🤖 Xatolar AI orqali tahlil qilinmoqda...")
+    try:
+        import feat_ai_core
+        res = await feat_ai_core.analyze_recent_errors(limit=8)
+    except Exception as exc:
+        res = {"ok": False, "analysis": f"⚠️ AI diagnostika moduli yuklanmadi: {exc}", "error_count": 0, "model_used": None}
+
+    header = f"🤖 <b>On-Demand AI Diagnostika</b> (oxirgi {res.get('error_count', 0)} ta xato)\n\n"
+    body = app.esc(res.get("analysis") or "Natija yo'q.")
+    footer = ""
+    if res.get("model_used"):
+        footer = f"\n\n<i>⚡ Model: {app.esc(res['model_used'])} · {int(round(res.get('latency_ms') or 0))} ms</i>"
+
+    kb_rows = []
+    if res.get("ok") and res.get("error_count", 0) > 0 and "patch" in app.OPTIONAL:
+        kb_rows.append([btn("🩹 Kichik tuzatish taklif qilish", "patch:from_diag")])
+    kb_rows.append([btn("⚠️ Xatolar jurnali", "diag:errs:0"), btn("⬅️ Diagnostika", "se:diag")])
+
+    await cb.message.edit_text(
+        header + body + footer,
+        reply_markup=messenger.with_delete(InlineKeyboardMarkup(inline_keyboard=kb_rows)),
+    )
 
 
 @router.callback_query(F.data == "diag:clear_errs")
@@ -224,30 +291,56 @@ async def cb_diag_clear_errs(cb: CallbackQuery):
     await cb.message.edit_text(text, reply_markup=messenger.with_delete(kb))
 
 
-
 # ------------------------------------------------------------------ joylashuv
 
 class City(StatesGroup):
     waiting = State()
 
 
+_PENDING_GPS: dict[int, dict] = {}
+
+
+async def _apply_location_update(
+    city_name: str,
+    lat: float | None = None,
+    lon: float | None = None,
+    *,
+    clear_coords_if_none: bool = False,
+) -> dict:
+    """Yagona lokatsiyani saqlaydi, api_cache ni tozalaydi va jobs.schedule_today() ni darhol ishga tushiradi."""
+    loc = sv.set_location_config(city_name, lat=lat, lon=lon, clear_coords_if_none=clear_coords_if_none)
+    import jobs
+    await jobs.schedule_today()
+    return loc
+
+
 @router.callback_query(F.data == "se:loc")
 async def cb_loc(cb: CallbackQuery):
-    loc = sv.weather_location()
-    lat, lon = db.get_setting("lat"), db.get_setting("lon")
-    coords = f"{lat}, {lon}" if lat and lon else f"{loc['lat']}, {loc['lon']} (Chirchiq standart)"
-    elev_s = f"{loc['elevation']} m" if loc["elevation"] is not None else "avto (DEM)"
-    await nav(cb, f"📍 <b>Joylashuv</b>\n\nShahar (namoz vaqtlari uchun): <b>{app.esc(sv.get_city())}</b>\n"
-                  f"Koordinata (ob-havo uchun): {coords}\nBalandlik: {elev_s} (<code>/balandlik</code>)",
-              [[btn("🏙 Shaharni o'zgartirish", "se:city")], [btn("📍 Joylashuvni yuborish", "se:geo")], [BACK]])
+    cfg = sv.get_location_config()
+    wloc = sv.weather_location()
+    coords = (
+        f"{cfg['lat']}, {cfg['lon']}"
+        if (cfg.get("lat") is not None and cfg.get("lon") is not None)
+        else f"{wloc['lat']}, {wloc['lon']} (shahar/standart zaxira)"
+    )
+    elev_s = f"{wloc['elevation']} m" if wloc["elevation"] is not None else "avto (DEM)"
+    await nav(
+        cb,
+        f"📍 <b>Joylashuv (Yagona manba)</b>\n\n"
+        f"Shahar: <b>{app.esc(cfg['city_name'])}</b>\n"
+        f"Koordinata: <code>{coords}</code>\n"
+        f"Balandlik: {elev_s} (<code>/balandlik</code>)",
+        [[btn("🏙 Shaharni o'zgartirish", "se:city")], [btn("📍 Joylashuvni yuborish", "se:geo")], [BACK]],
+    )
 
 
 @router.callback_query(F.data == "se:city")
 async def cb_city(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
+    _PENDING_GPS.pop(app.CHAT_ID, None)
     await state.clear()
     await state.set_state(City.waiting)
-    await common.ask(state, "Shahar nomini yozing (lotin harflarda, masalan <code>Tashkent</code>):")
+    await common.ask(state, "Shahar nomini yozing (masalan: <code>To'rtko'l</code> yoki <code>Tashkent</code>):")
 
 
 @router.message(City.waiting)
@@ -257,12 +350,23 @@ async def process_city(message: Message, state: FSMContext):
     if not name or len(name) > 60:
         await messenger.send("Shahar nomini yozing.", "confirm", bind_trigger=False)
         return
-    db.set_setting("city", name)
+    pending_gps = _PENDING_GPS.pop(app.CHAT_ID, None)
+    coords = await asyncio.to_thread(sv.geocode_city, name)
+    if coords:
+        lat, lon = coords
+    elif pending_gps:
+        lat, lon = pending_gps["lat"], pending_gps["lon"]
+    else:
+        lat, lon = None, None
+
+    await _apply_location_update(name, lat=lat, lon=lon, clear_coords_if_none=(lat is None))
     await common.clear_prompts(state)
     await state.clear()
-    import jobs
-    await jobs.schedule_today()
-    await messenger.send(f"✅ Shahar: <b>{app.esc(name)}</b>. Namoz vaqtlari yangilandi.", "confirm", bind_trigger=False)
+    await messenger.send(
+        f"📍 Shahar yangilandi: <b>{app.esc(name)}</b>. Bugungi namoz vaqtlari va ob-havo qayta yuklandi.",
+        "confirm",
+        bind_trigger=False,
+    )
 
 
 @router.message(Command("shahar"))
@@ -272,10 +376,13 @@ async def cmd_city(message: Message):
         await messenger.send(f"Hozirgi shahar: <b>{app.esc(sv.get_city())}</b>\nO'zgartirish: /shahar Tashkent", "info")
         return
     name = parts[1].strip()
-    db.set_setting("city", name)
-    import jobs
-    await jobs.schedule_today()
-    await messenger.send(f"✅ Shahar: <b>{app.esc(name)}</b>", "confirm")
+    coords = await asyncio.to_thread(sv.geocode_city, name)
+    lat, lon = coords if coords else (None, None)
+    await _apply_location_update(name, lat=lat, lon=lon, clear_coords_if_none=(lat is None))
+    await messenger.send(
+        f"📍 Shahar yangilandi: <b>{app.esc(name)}</b>. Bugungi namoz vaqtlari va ob-havo qayta yuklandi.",
+        "confirm",
+    )
 
 
 @router.callback_query(F.data == "se:geo")
@@ -284,17 +391,50 @@ async def cb_geo(cb: CallbackQuery):
     kb = ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="📍 Joylashuvni yuborish", request_location=True)],
                   [KeyboardButton(text="⬅️ Bekor")]], resize_keyboard=True, one_time_keyboard=True)
-    await messenger.send("Pastdagi tugma orqali joylashuvingizni yuboring (faqat koordinata saqlanadi).",
+    await messenger.send("Pastdagi tugma orqali joylashuvingizni yuboring (shahar nomi avtomatik aniqlanadi).",
                          "flow", kb, deletable=False, bind_trigger=False)
 
 
 @router.message(F.location)
 async def got_location(message: Message):
-    db.set_setting("lat", f"{message.location.latitude:.4f}")
-    db.set_setting("lon", f"{message.location.longitude:.4f}")
-    sv.clear_weather_cache()
-    await messenger.send("✅ Joylashuv saqlandi.", "confirm")
+    lat = round(float(message.location.latitude), 4)
+    lon = round(float(message.location.longitude), 4)
+    detected_name = await asyncio.to_thread(sv.reverse_geocode, lat, lon)
+    _PENDING_GPS[app.CHAT_ID] = {"lat": lat, "lon": lon, "detected_name": detected_name}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn("✅ Ha, to'g'ri", "se:gps_ok"), btn("✏️ Yo'q, boshqa shahar", "se:gps_edit")],
+    ])
+    await messenger.send(
+        f"📍 Aniqlangan manzil: <b>{app.esc(detected_name)}</b>. To'g'rimi?",
+        "confirm",
+        kb,
+        actionable=True,
+    )
+
+
+@router.callback_query(F.data == "se:gps_ok")
+async def cb_gps_confirm(cb: CallbackQuery):
+    pending = _PENDING_GPS.pop(app.CHAT_ID, None)
+    if not pending:
+        await cb.answer("GPS ma'lumoti topilmadi. Qaytadan yuboring.", show_alert=True)
+        return
+    await cb.answer("Saqlanmoqda...")
+    city_name = pending["detected_name"]
+    await _apply_location_update(city_name, lat=pending["lat"], lon=pending["lon"])
+    await cb.message.edit_text(
+        f"📍 Shahar yangilandi: <b>{app.esc(city_name)}</b>. Bugungi namoz vaqtlari va ob-havo qayta yuklandi.",
+        reply_markup=messenger.with_delete(None),
+    )
     await messenger.send("Asosiy menyu:", "system", common.main_kb(), deletable=False, bind_trigger=False)
+
+
+@router.callback_query(F.data == "se:gps_edit")
+async def cb_gps_edit(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.clear()
+    await state.set_state(City.waiting)
+    await cb.message.edit_text("✏️ Shahar nomini qo'lda kiriting (masalan: <code>To'rtko'l</code>).")
+    await common.ask(state, "Shahar nomini yozing (masalan: <code>To'rtko'l</code>):")
 
 
 @router.message(F.text == "⬅️ Bekor")

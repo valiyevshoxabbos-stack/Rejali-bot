@@ -749,10 +749,48 @@ CREATE TABLE IF NOT EXISTS profile_learned_messages (
 CREATE INDEX IF NOT EXISTS idx_plm_chat_created ON profile_learned_messages(chat_id, id DESC);
 """
 
+# v14: Yagona lokatsiya konfiguratsiyasi (system_configs) va Variant C (code_patches, code_backups).
+MIGRATION_14 = """
+CREATE TABLE IF NOT EXISTS system_configs (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS code_patches (
+    id TEXT PRIMARY KEY,
+    file_path TEXT NOT NULL,
+    original_content TEXT NOT NULL,
+    patched_content TEXT NOT NULL,
+    diff_text TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    review_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    verified_at TEXT,
+    applied_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_code_patches_status ON code_patches(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS code_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    patch_id TEXT,
+    file_path TEXT NOT NULL,
+    previous_content TEXT NOT NULL,
+    previous_sha TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT '',
+    commit_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    rolled_back_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_code_backups_created ON code_backups(id DESC);
+"""
+
 MIGRATIONS = [
     MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6,
     MIGRATION_7, MIGRATION_8, MIGRATION_9, MIGRATION_10, MIGRATION_11, MIGRATION_12,
-    MIGRATION_13,
+    MIGRATION_13, MIGRATION_14,
 ]
 LAST_MIGRATED_FROM: int | None = None
 
@@ -861,6 +899,112 @@ def set_setting(key: str, value: str):
 
 def del_setting(key: str):
     ex("DELETE FROM settings WHERE key = ?", (key,))
+
+
+def _ensure_system_configs_table():
+    ex(
+        "CREATE TABLE IF NOT EXISTS system_configs ("
+        "key TEXT PRIMARY KEY, "
+        "value TEXT NOT NULL, "
+        "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+        ")"
+    )
+
+
+def get_system_config(key: str, default: str | None = None) -> str | None:
+    """system_configs jadvalidan qiymat o'qiydi (Single Source of Truth)."""
+    try:
+        row = q1("SELECT value FROM system_configs WHERE key = ?", (key,))
+        return row["value"] if row else default
+    except Exception:
+        return default
+
+
+def set_system_config(key: str, value: str):
+    """system_configs jadvaliga qiymat yozadi."""
+    _ensure_system_configs_table()
+    ex(
+        "INSERT INTO system_configs (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+        (key, str(value)),
+    )
+
+
+def del_system_config(key: str):
+    try:
+        ex("DELETE FROM system_configs WHERE key = ?", (key,))
+    except Exception:
+        pass
+
+
+_SEED_CITY_COORDS = {
+    "chirchiq": ("41.4689", "69.5822"),
+    "tashkent": ("41.2995", "69.2401"),
+    "toshkent": ("41.2995", "69.2401"),
+    "samarqand": ("39.6542", "66.9597"),
+    "samarkand": ("39.6542", "66.9597"),
+    "buxoro": ("39.7747", "64.4286"),
+    "bukhara": ("39.7747", "64.4286"),
+    "to'rtko'l": ("41.5522", "61.0033"),
+    "turtkul": ("41.5522", "61.0033"),
+    "nukus": ("42.4619", "59.6166"),
+    "urganch": ("41.5500", "60.6333"),
+    "namangan": ("40.9983", "71.6726"),
+    "andijon": ("40.7821", "72.3442"),
+    "farg'ona": ("40.3842", "71.7843"),
+    "qarshi": ("38.8606", "65.7891"),
+    "termiz": ("37.2242", "67.2783"),
+    "jizzax": ("40.1158", "67.8422"),
+    "navoiy": ("40.0844", "65.3792"),
+    "guliston": ("40.4897", "68.7842"),
+}
+
+
+def seed_location_config():
+    """
+    Yagona lokatsiya manbasi (`system_configs`) ni faqat birinchi marta bo'sh bo'lganda
+    boshlang'ich qiymat (avvalgi `settings` yoki Railway env fallback) bilan to'ldiradi.
+    Baza to'ldirilgach env o'zgaruvchilariga qayta tayanilmaydi.
+    """
+    try:
+        tables = {r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "system_configs" not in tables:
+            _ensure_system_configs_table()
+
+        cur_city = get_system_config("city_name")
+        if cur_city is not None and cur_city.strip():
+            return
+
+        legacy_city = (get_setting("city") or "").strip() if "settings" in tables else ""
+        env_city = (os.environ.get("CITY") or "").strip()
+        seed_city = legacy_city or env_city or "Chirchiq"
+        set_system_config("city_name", seed_city)
+
+        cur_lat = get_system_config("lat")
+        cur_lon = get_system_config("lon")
+        if not (cur_lat and cur_lon):
+            legacy_lat = (get_setting("lat") or "").strip() if "settings" in tables else ""
+            legacy_lon = (get_setting("lon") or "").strip() if "settings" in tables else ""
+            env_lat = (os.environ.get("LAT") or "").strip()
+            env_lon = (os.environ.get("LON") or "").strip()
+            if legacy_lat and legacy_lon:
+                set_system_config("lat", legacy_lat)
+                set_system_config("lon", legacy_lon)
+            elif env_lat and env_lon:
+                set_system_config("lat", env_lat)
+                set_system_config("lon", env_lon)
+            else:
+                known = _SEED_CITY_COORDS.get(seed_city.strip().lower())
+                if known:
+                    set_system_config("lat", known[0])
+                    set_system_config("lon", known[1])
+
+        if "settings" in tables:
+            legacy_elev = (get_setting("elevation") or "").strip()
+            if legacy_elev and get_system_config("elevation") is None:
+                set_system_config("elevation", legacy_elev)
+    except Exception as e:
+        log.warning(f"seed_location_config xatoligi: {e}")
 
 
 def vacuum():
@@ -1083,9 +1227,68 @@ def set_api_cache(cache_key: str, payload: dict):
         log.warning(f"api_cache yozishda xatolik ({cache_key}): {e}")
 
 
+def get_latest_api_cache(prefix: str) -> tuple[dict | None, str | None]:
+    """Berilgan prefiks bo'yicha eng so'nggi muvaffaqiyatli keshlangan yozuvni qaytaradi."""
+    try:
+        tables = {r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "api_cache" not in tables:
+            return None, None
+        row = q1(
+            "SELECT payload_json, updated_at FROM api_cache WHERE cache_key LIKE ? ORDER BY updated_at DESC LIMIT 1",
+            (f"{prefix}%",),
+        )
+        if row and row["payload_json"]:
+            import json
+            return json.loads(row["payload_json"]), str(row["updated_at"])
+    except Exception as e:
+        log.warning(f"get_latest_api_cache xatoligi ({prefix}): {e}")
+    return None, None
+
+
+def clear_api_cache_prefix(prefixes: tuple[str, ...] = ("prayers_", "weather_")) -> int:
+    """Berilgan prefikslar bo'yicha api_cache yozuvlarini darhol tozalaydi (Instant Reset)."""
+    deleted = 0
+    try:
+        tables = {r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "api_cache" not in tables:
+            return 0
+        for pref in prefixes:
+            deleted += ex("DELETE FROM api_cache WHERE cache_key LIKE ?", (f"{pref}%",))
+    except Exception as e:
+        log.warning(f"clear_api_cache_prefix xatoligi: {e}")
+    return deleted
+
+
+_IGNORABLE_TG_PATTERNS = (
+    "message is not modified",
+    "query is too old",
+    "query id is invalid",
+    "response timeout expired",
+    "connection reset by peer",
+    "broken pipe",
+    "server disconnected",
+    "connection aborted",
+)
+
+
+def is_ignorable_telegram_error(error_type: str, error_message: str) -> bool:
+    """
+    Mayda yoki vaqtinchalik Telegram tarmoq xatolarini aniqlaydi
+    (system_error_logs jurnalini to'ldirmaslik uchun warning darajasiga tushiriladi).
+    """
+    etype = (error_type or "").lower()
+    emsg = (error_message or "").lower()
+    if any(pat in emsg for pat in _IGNORABLE_TG_PATTERNS):
+        return True
+    if etype == "telegramnetworkerror":
+        return True
+    return False
+
+
 def log_error(error_type: str, error_message: str, traceback_text: str = "", context_info: str = ""):
     """Tizim xatolarini system_error_logs jadvaliga xavfsiz yozadi."""
-    if "message is not modified" in str(error_message).lower():
+    if is_ignorable_telegram_error(error_type, str(error_message)):
+        log.warning(f"Mayda/vaqtinchalik Telegram xatosi (warning): {error_type}: {str(error_message)[:200]}")
         return
     try:
         tables = {r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -1145,6 +1348,7 @@ def init_db() -> list[str]:
     ensure_health_items_columns()
     seed_edu_data()
     seed_system_schedules()
+    seed_location_config()
     return backups
 
 
@@ -1210,6 +1414,7 @@ def restore_from_file(src_path: str, stamp: str) -> str:
     ensure_health_items_columns()
     seed_edu_data()
     seed_system_schedules()
+    seed_location_config()
     return safety_bak
 
 

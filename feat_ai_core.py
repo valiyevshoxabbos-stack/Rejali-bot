@@ -614,3 +614,87 @@ async def process_user_turn(
             "latency_ms": round(total_latency, 1),
             "session_id": sid,
         }
+
+
+def _build_light_diagnostic_config(system_instruction: str) -> Any:
+    """On-Demand diagnostika uchun asboblarsiz, token-tejamkor Gemini konfiguratsiyasi."""
+    try:
+        from google.genai import types
+        return types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.2,
+        )
+    except Exception:
+        return {
+            "system_instruction": system_instruction,
+            "temperature": 0.2,
+        }
+
+
+async def analyze_recent_errors(
+    limit: int = 8,
+    router_instance: ai_router.SmartModelRouter | None = None,
+) -> dict:
+    """
+    On-Demand AI Diagnostika (faqat foydalanuvchi tugmani bosganda ishlaydi, fonda hech qachon chaqirilmaydi):
+    Oxirgi 5–10 ta xatoni o'qib, eng yengil (`light`) model orqali o'zbek tilida qisqa Sabab + Yechim chiqaradi.
+    """
+    safe_limit = max(5, min(10, int(limit or 8)))
+    rows, total = db.get_recent_errors(limit=safe_limit, offset=0)
+    if not rows:
+        return {
+            "ok": True,
+            "analysis": "✅ Xatolar jurnali bo'sh — tahlil qilinadigan muammo yo'q.",
+            "error_count": 0,
+            "model_used": None,
+            "latency_ms": 0.0,
+        }
+
+    compact_lines = []
+    for idx, r in enumerate(rows, 1):
+        ts = str(r.get("occurred_at") or "")[:16].replace("T", " ")
+        etype = str(r.get("error_type") or "Error")
+        emsg = str(r.get("error_message") or "")[:220]
+        ctx = str(r.get("context_info") or "")[:80]
+        compact_lines.append(f"{idx}. [{ts}] {etype}: {emsg}" + (f" (ctx: {ctx})" if ctx else ""))
+
+    sys_inst = (
+        "Sen AltronBek Telegram boti backend diagnostika mutaxassisisisan. "
+        "Faqat o'zbek tilida, juda qisqa va amaliy javob ber: "
+        "1) Sabab (1-2 gap), 2) Yechim (1-3 aniq qadam). Ortiqcha kirish so'zi yozma."
+    )
+    prompt = (
+        f"Quyidagi oxirgi {len(rows)} ta (jami {total}) tizim xatolarini tahlil qilib, "
+        "qisqa «Sabab» va «Yechim» yoz:\n\n" + "\n".join(compact_lines)
+    )
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    config = _build_light_diagnostic_config(sys_inst)
+
+    router = router_instance or ai_router.SmartModelRouter()
+    try:
+        resp, used_model, lat_ms = await router.generate_content(contents=contents, tier="light", config=config)
+        analysis = _extract_text(resp) or "Tahlil natijasi bo'sh qaytdi."
+        return {
+            "ok": True,
+            "analysis": analysis,
+            "error_count": len(rows),
+            "model_used": used_model,
+            "latency_ms": round(lat_ms, 1),
+        }
+    except (ai_router.AIMissingKeyError, ai_router.AIUnavailableError) as exc:
+        return {
+            "ok": False,
+            "analysis": f"⚠️ {exc}",
+            "error_count": len(rows),
+            "model_used": None,
+            "latency_ms": 0.0,
+        }
+    except Exception as exc:
+        app.log.warning(f"On-demand AI diagnostika xatoligi: {exc}")
+        return {
+            "ok": False,
+            "analysis": f"⚠️ AI diagnostika vaqtincha ishlamadi: {exc}",
+            "error_count": len(rows),
+            "model_used": None,
+            "latency_ms": 0.0,
+        }

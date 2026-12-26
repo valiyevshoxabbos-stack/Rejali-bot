@@ -50,14 +50,26 @@ async def schedule_today():
     _clear_day_jobs()
 
     valid = set()
-    open_sleep = feat_sleep.has_open_sleep()
+    try:
+        open_sleep = feat_sleep.has_open_sleep()
+    except Exception as e:
+        open_sleep = False
+        db.log_error("SleepCheckError", str(e), traceback.format_exc(), "jobs.schedule_today")
 
-    # 2. Standart va maxsus kunlik eslatmalar (Zal, Yotish, Checkpoints)
+    # 2. Standart va maxsus kunlik eslatmalar (Zal, Uyqu/Yotish, Checkpoints)
     try:
         for rem in sv.reminders_for_day(today):
-            if rem.get("slug") == "yotish" and open_sleep:
-                continue
-            valid.add(feat_reminders.schedule_reminder_today(rem, today))
+            try:
+                if rem.get("slug") == "yotish" and open_sleep:
+                    continue
+                valid.add(feat_reminders.schedule_reminder_today(rem, today))
+            except Exception as rem_err:
+                db.log_error(
+                    "StandardRemindersError",
+                    f"Eslatma '{rem.get('title', '?')}' xatoligi: {rem_err}",
+                    traceback.format_exc(),
+                    "jobs.schedule_today",
+                )
 
         for row in db.q("SELECT id, scheduled_at FROM occurrences WHERE date = ? AND reminder_id IS NOT NULL "
                         "AND status = 'pending' AND is_rescheduled = 0 AND is_manual = 0", (today.isoformat(),)):
@@ -80,8 +92,10 @@ async def schedule_today():
     except Exception as e:
         db.log_error("OccurrencesError", str(e), traceback.format_exc(), "jobs.schedule_today")
 
-    # 4. Namoz vaqtlari va qazo muddatlari (Tashqi API)
+    # 4. Namoz vaqtlari va qazo muddatlari (Tashqi API — to'liq izolyatsiyalangan)
     times = None
+    loc = sv.get_location_config()
+    loc_ctx = f"jobs.schedule_today | city={loc['city_name']} coords={loc.get('lat')},{loc.get('lon')}"
     try:
         times = await feat_summary.prayer_times_today()
         if times:
@@ -99,10 +113,13 @@ async def schedule_today():
             if dl_prev > now:
                 app.schedule_job(dl_prev, feat_qazo.check_qazo, [], "qazo_dl_prev")
         else:
-            db.log_error("PrayerScheduleError", "Namoz vaqtlarini olib bo'lmadi (API ishlamayapti)", "", "jobs.schedule_today")
+            detail_msg = sv.format_last_prayer_error()
+            db.log_error("PrayerScheduleError", detail_msg, "", loc_ctx)
+            app.log.warning(f"Namoz vaqtlarini rejalashtirishda xatolik (lokal eslatmalar daxlsiz qoldi): {detail_msg}")
     except Exception as e:
-        db.log_error("PrayerScheduleError", str(e), traceback.format_exc(), "jobs.schedule_today")
-        app.log.warning(f"Namoz vaqtlarini rejalashtirishda xatolik (lokal eslatmalar daxlsiz qoldi): {e}")
+        detail_msg = sv.format_last_prayer_error(e)
+        db.log_error("PrayerScheduleError", detail_msg, traceback.format_exc(), loc_ctx)
+        app.log.warning(f"Namoz vaqtlarini rejalashtirishda xatolik (lokal eslatmalar daxlsiz qoldi): {detail_msg}")
 
     # 4.5. Dinamik tizim vaqtlari (system_schedules) va dinamik eslatmalar (dynamic_reminders)
     try:
